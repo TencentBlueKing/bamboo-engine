@@ -103,7 +103,7 @@ def test_revoke_pipeline():
 
     runtime.has_state.assert_called_once_with(pipeline_id)
     runtime.pre_revoke_pipeline.assert_called_once_with(pipeline_id)
-    runtime.set_state.assert_called_once_with(node_id=pipeline_id, to_state=states.REVOKED)
+    runtime.set_state.assert_called_once_with(node_id=pipeline_id, to_state=states.REVOKED, set_archive_time=True)
     runtime.post_revoke_pipeline.assert_called_once_with(pipeline_id)
 
 
