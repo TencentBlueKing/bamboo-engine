@@ -226,7 +226,7 @@ class Engine:
 
         self.runtime.pre_revoke_pipeline(pipeline_id)
 
-        self.runtime.set_state(node_id=pipeline_id, to_state=states.REVOKED)
+        self.runtime.set_state(node_id=pipeline_id, to_state=states.REVOKED, set_archive_time=True)
 
         self.runtime.post_revoke_pipeline(pipeline_id)
 

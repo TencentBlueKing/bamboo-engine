@@ -58,6 +58,7 @@ def test_revoke_pipeline_with_nest_parallel():
 
     state = runtime.get_state(pipeline["id"])
     assert state.name == states.REVOKED
+    assert state.archived_time is not None
 
     not_execute = [cg_1, cg_2, end]
     not_execute.extend([a.id for a in acts_group_1])
