@@ -65,14 +65,14 @@ tests-mypy = ["mypy (>=1.11.1)", "pytest-mypy-plugins"]
 
 [[package]]
 name = "bamboo-engine"
-version = "3.0.8"
+version = "3.0.9"
 description = "Bamboo-engine is a general-purpose workflow engine"
 optional = false
 python-versions = "<3.12,>=3.11"
 groups = ["main"]
 files = [
-    {file = "bamboo_engine-3.0.8-py3-none-any.whl", hash = "sha256:cd47dd07238b426ca9db9fa531af396c7477710d6ffc8ff7604938c7632fd306"},
-    {file = "bamboo_engine-3.0.8.tar.gz", hash = "sha256:331b0a0b0c66c0713fb97058fb1b036329ddcf6b97ea6f451f526be06d011320"},
+    {file = "bamboo_engine-3.0.9-py3-none-any.whl", hash = "sha256:31bcc11332d2b6d1b6d56b2dc303ba38ebad31986d634768163c20744bd528a7"},
+    {file = "bamboo_engine-3.0.9.tar.gz", hash = "sha256:2ce984f3654f96aa501ca8110f9b4717088456260e723d461628197f046d0d82"},
 ]
 
 [package.dependencies]
@@ -1453,4 +1453,4 @@ watchdog = ["watchdog (>=2.3)"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.12"
-content-hash = "129b8b4d4321ef82aceb5b7e7c6ad3aed7b4de12afe9e5377be010f16c0cda96"
+content-hash = "e93dd4fb89352ebc300a3c04e95735aa43773ae5e029247eb56ee696b75285e0"
