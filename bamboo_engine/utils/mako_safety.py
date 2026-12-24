@@ -84,6 +84,11 @@ MAKO_RESERVED_NAMESPACES = frozenset(
     }
 )
 
+# 仅允许业务 context 同名键以"光杆变量"形式参与简单运算（如 ``${parent + ''}``）的保留名；
+# 其余 Mako 内部对象（尤其是 ``self / context / local / pageargs``）连光杆引用也一律禁止。
+MAKO_BARE_ALLOWED_RESERVED_NAMES = frozenset({"caller", "parent"})
+MAKO_STRICT_RESERVED_NAMESPACES = MAKO_RESERVED_NAMESPACES - MAKO_BARE_ALLOWED_RESERVED_NAMES
+
 # attr 链路上一旦出现下列名字就立刻拒绝。
 #
 # 根 ``Name`` 白名单只能防"未授权根标识符"，挡不住通过白名单根名（如 ``os``、``datetime``、
@@ -110,9 +115,25 @@ DANGEROUS_ATTR_NAMES = frozenset(
         "threading",
         "builtins",
         "__builtins__",
+        "importlib",
+        "importlib_metadata",
+        "import_module",
+        "codecs",
+        "bltns",
         # 通过模块字典反向触达任意已导入模块
         "modules",
         # 进程 / 文件描述符相关原语（即便有人未来误把 ``os`` 加进白名单，也再加一层）
+        "eval",
+        "exec",
+        "open",
+        "Popen",
+        "check_output",
+        "check_call",
+        "getoutput",
+        "getstatusoutput",
+        "exec_module",
+        "load_module",
+        "spec_from_file_location",
         "popen",
         "popen2",
         "popen3",
@@ -227,13 +248,17 @@ class SingleLineNodeVisitor(ast.NodeVisitor):
         if node.attr in FORBIDDEN_TEMPLATE_METHODS:
             raise ForbiddenMakoTemplateException("can not call forbidden method")
         root_kind, root_name, _attrs = resolve_attr_chain(node)
-        if root_kind == "name" and root_name in MAKO_RESERVED_NAMESPACES:
+        if (root_kind == "name" and root_name in MAKO_RESERVED_NAMESPACES) or contains_name(
+            node.value, MAKO_RESERVED_NAMESPACES
+        ):
             raise ForbiddenMakoTemplateException("can not access mako reserved namespace attribute")
         self.generic_visit(node)
 
     def visit_Name(self, node):
         if node.id.startswith("__"):
             raise ForbiddenMakoTemplateException("can not access private method")
+        if isinstance(node.ctx, ast.Load) and node.id in MAKO_STRICT_RESERVED_NAMESPACES:
+            raise ForbiddenMakoTemplateException("can not access mako reserved namespace")
         self.generic_visit(node)
 
     def visit_Subscript(self, node):
@@ -300,6 +325,16 @@ def resolve_attr_chain(node):
     return "other", None, attrs
 
 
+def contains_name(node, names):
+    """Return True if ``node`` subtree loads any identifier in ``names``."""
+    if not names:
+        return False
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load) and child.id in names:
+            return True
+    return False
+
+
 def import_chain_violation(root, attrs, aliases):
     if not root:
         return None
@@ -323,6 +358,12 @@ def configured_import_aliases():
 
     modules = getattr(Settings, "MAKO_SANDBOX_IMPORT_MODULES", None) or {}
     return frozenset(alias for alias in modules.values() if alias)
+
+
+def configured_import_roots(aliases=None):
+    if aliases is None:
+        aliases = configured_import_aliases()
+    return frozenset(alias.split(".", 1)[0] for alias in aliases)
 
 
 def build_allowed_names(context, *, extra=()):
@@ -366,13 +407,14 @@ class WhitelistNameVisitor(ast.NodeVisitor):
       * ``enforce``：抛 :exc:`ForbiddenMakoTemplateException`，由
         :func:`bamboo_engine.utils.mako_utils.checker.check_mako_template_safety` 捕获。
 
-    光杆保留名（:data:`MAKO_RESERVED_NAMESPACES`）放行；保留名上的属性链仍拒，
-    避免 ``self.module...`` 一类 SSTI 链路被放行。单下划线 attr 不再一刀切，
-    仅双下划线与 :data:`DANGEROUS_ATTR_NAMES` 在属性节点上拦截。
+    上下文变量、配置的模块路径和局部绑定分别按各自作用域解析。
 
     支持 ``ListComp / SetComp / DictComp / GeneratorExp / Lambda`` 引入的局部
     绑定——这些临时变量会被压入作用域栈，在子树访问完后自动弹出。
     """
+
+    exception_class = ForbiddenMakoTemplateException
+    logger = logger
 
     def __init__(self, allowed_names, mode="enforce", on_violation=None):
         if mode not in {"warn", "enforce"}:
@@ -381,16 +423,12 @@ class WhitelistNameVisitor(ast.NodeVisitor):
         self.mode = mode
         self.on_violation = on_violation
         self.scope_stack = []
+        self.import_aliases = configured_import_aliases()
+        self.import_roots = configured_import_roots(self.import_aliases)
+        self._in_computed_receiver = False
 
-    def _name_allowed(self, name):
-        if name in MAKO_RESERVED_NAMESPACES:
-            return False
-        if name in self.allowed_names:
-            return True
-        for scope in self.scope_stack:
-            if name in scope:
-                return True
-        return False
+    def _is_local(self, name):
+        return any(name in scope for scope in self.scope_stack)
 
     def _violate(self, name, reason):
         msg = "name not in whitelist: {} ({})".format(name, reason)
@@ -398,10 +436,10 @@ class WhitelistNameVisitor(ast.NodeVisitor):
             try:
                 self.on_violation(name, reason)
             except Exception:  # pragma: no cover - defensive
-                logger.exception("on_violation callback raised")
+                self.logger.exception("on_violation callback raised")
         if self.mode == "enforce":
-            raise ForbiddenMakoTemplateException(msg)
-        logger.warning("[mako_whitelist] %s", msg)
+            raise self.exception_class(msg)
+        self.logger.warning("[mako_whitelist] %s", msg)
 
     @staticmethod
     def _collect_targets(target, into):
@@ -414,13 +452,18 @@ class WhitelistNameVisitor(ast.NodeVisitor):
                 WhitelistNameVisitor._collect_targets(elt, into)
 
     def visit_Name(self, node):
-        # Store / Del 上下文是赋值/删除目标，由 _enter_* 显式处理，跳过命名检查
-        if not isinstance(node.ctx, ast.Load):
+        if isinstance(node.ctx, ast.Load):
+            self._check_name(node.id, attribute_root=False)
+
+    def _check_name(self, name, *, attribute_root):
+        if name in MAKO_STRICT_RESERVED_NAMESPACES:
+            self._violate(name, "mako reserved namespace")
+        elif self._is_local(name):
             return
-        if node.id in MAKO_RESERVED_NAMESPACES:
-            return
-        if not self._name_allowed(node.id):
-            self._violate(node.id, "not in whitelist")
+        elif name not in self.allowed_names:
+            self._violate(name, "not in whitelist")
+        elif not attribute_root and name in self.import_roots:
+            self._violate(name, "import module root cannot be used directly")
 
     def visit_Attribute(self, node):
         if self.mode == "enforce" and node.attr == "format":
@@ -436,50 +479,78 @@ class WhitelistNameVisitor(ast.NodeVisitor):
             self._violate(node.attr, "frame or generator internals")
             return
         kind, root, attrs = resolve_attr_chain(node)
-        if kind == "name" and root in MAKO_RESERVED_NAMESPACES:
-            self._violate(root, "mako reserved namespace attribute")
+        if contains_name(node.value, MAKO_RESERVED_NAMESPACES):
+            self._violate(root or node.attr, "mako reserved namespace attribute")
             return
-        if kind == "name":
-            reason = import_chain_violation(root, attrs, configured_import_aliases())
+        if kind == "name" and root in self.import_roots and not self._is_local(root):
+            reason = import_chain_violation(root, attrs, self.import_aliases)
             if reason:
                 self._violate(root, reason)
+                return
+            if self._in_computed_receiver:
+                self._violate(root, "expected a module call result")
+                return
+        if isinstance(node.value, ast.Name):
+            self._check_name(node.value.id, attribute_root=True)
+        elif kind == "other":
+            self._visit_receiver(node.value, computed=True)
+        else:
+            self.visit(node.value)
+
+    def _visit_receiver(self, node, *, computed):
+        previous = self._in_computed_receiver
+        self._in_computed_receiver = computed
+        try:
+            self.visit(node)
+        finally:
+            self._in_computed_receiver = previous
+
+    def visit_Call(self, node):
+        # 调用结果可参与下标、算术等运算。实参仍在调用者的作用域内检查。
+        if self._in_computed_receiver and isinstance(node.func, ast.Attribute):
+            kind, root, _ = resolve_attr_chain(node.func)
+            if kind == "name" and root in self.import_roots and not self._is_local(root):
+                self._visit_receiver(node.func, computed=False)
+                for arg in (*node.args, *node.keywords):
+                    self.visit(arg)
                 return
         self.generic_visit(node)
 
     def _enter_comprehension(self, node):
         local = set()
-        for gen in node.generators:
-            self._collect_targets(gen.target, local)
         self.scope_stack.append(local)
         try:
-            self.generic_visit(node)
+            # 每一层先求迭代对象，再绑定本层目标，随后求条件和下一层。
+            for gen in node.generators:
+                self.visit(gen.iter)
+                self.visit(gen.target)
+                self._collect_targets(gen.target, local)
+                for condition in gen.ifs:
+                    self.visit(condition)
+            if isinstance(node, ast.DictComp):
+                self.visit(node.key)
+                self.visit(node.value)
+            else:
+                self.visit(node.elt)
         finally:
             self.scope_stack.pop()
 
-    def visit_ListComp(self, node):
-        self._enter_comprehension(node)
-
-    def visit_SetComp(self, node):
-        self._enter_comprehension(node)
-
-    def visit_DictComp(self, node):
-        self._enter_comprehension(node)
-
-    def visit_GeneratorExp(self, node):
-        self._enter_comprehension(node)
+    visit_ListComp = _enter_comprehension
+    visit_SetComp = _enter_comprehension
+    visit_DictComp = _enter_comprehension
+    visit_GeneratorExp = _enter_comprehension
 
     def visit_Lambda(self, node):
-        local = set()
+        # 默认参数在外层作用域求值。
         args = node.args
-        local.update(arg.arg for arg in args.args)
-        local.update(arg.arg for arg in args.kwonlyargs)
-        local.update(arg.arg for arg in getattr(args, "posonlyargs", ()) or ())
+        self.visit(args)
+        local = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
         if args.vararg:
             local.add(args.vararg.arg)
         if args.kwarg:
             local.add(args.kwarg.arg)
         self.scope_stack.append(local)
         try:
-            self.generic_visit(node)
+            self.visit(node.body)
         finally:
             self.scope_stack.pop()
