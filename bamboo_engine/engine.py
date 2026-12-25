@@ -272,6 +272,11 @@ class Engine:
         if node.type in (NodeType.SubProcess, NodeType.SubCanvas):
             raise InvalidOperationError("can not use pause_node_appoint api for {}".format(node.type))
 
+        state = self.runtime.get_state_or_none(node_id)
+        # 预约只在节点启动前生效。LOOP_READY 继续为 READY 会从第一轮重新执行。
+        if state and state.name != states.READY:
+            raise InvalidOperationError("can not appoint pause for node({}) in state {}".format(node_id, state.name))
+
         process_id = self.runtime.get_process_id_with_current_node_id(node_id)
         process_info: Optional[ProcessInfo] = None
         if process_id:

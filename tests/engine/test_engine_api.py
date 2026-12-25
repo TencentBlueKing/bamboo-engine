@@ -204,7 +204,8 @@ def test_resume_pipeline__can_not_find_suspended_process():
     runtime.post_resume_pipeline.assert_called_once_with(pipeline_id)
 
 
-def test_pause_node_appoint():
+@pytest.mark.parametrize("current_state", [None, states.READY])
+def test_pause_node_appoint(current_state):
     node_id = "nid"
     node_type = NodeType.ServiceActivity
 
@@ -213,6 +214,10 @@ def test_pause_node_appoint():
 
     runtime = MagicMock()
     runtime.get_node = MagicMock(return_value=node)
+    state = MagicMock() if current_state else None
+    if state:
+        state.name = current_state
+    runtime.get_state_or_none.return_value = state
 
     engine = Engine(runtime=runtime)
     engine.pause_node_appoint(node_id)
@@ -220,6 +225,21 @@ def test_pause_node_appoint():
     runtime.pre_pause_node.assert_called_once_with(node_id)
     runtime.set_state.assert_called_once_with(node_id=node_id, to_state=states.SUSPENDED)
     runtime.post_pause_node.assert_called_once_with(node_id)
+
+
+@pytest.mark.parametrize("current_state", [states.RUNNING, states.LOOP_READY, states.FINISHED, states.FAILED])
+def test_pause_node_appoint_rejects_started_or_loop_retry_node(current_state):
+    runtime = MagicMock()
+    runtime.get_node.return_value.type = NodeType.ServiceActivity
+    runtime.get_state_or_none.return_value.name = current_state
+
+    with pytest.raises(exceptions.InvalidOperationError):
+        Engine(runtime).pause_node_appoint("nid")
+
+    runtime.pre_pause_node.assert_not_called()
+    runtime.get_service.assert_not_called()
+    runtime.set_state.assert_not_called()
+    runtime.post_pause_node.assert_not_called()
 
 
 def test_pause_node_appoint__node_type_is_subprocess():
