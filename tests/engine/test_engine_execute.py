@@ -927,7 +927,7 @@ def test_execute__has_reversed_rollback_plan(node_id, pi, interrupter, node, sta
 
 def test_execute__recover_with_state_not_exsit(node_id, pi, interrupter, node, state, recover_point):
     recover_point.state_already_exist = False
-    recover_point.running_node_version = "set_running_return_version"
+    recover_point.running_node_version = state.version
     interrupter.recover_point = recover_point
 
     runtime = MagicMock()
@@ -961,7 +961,7 @@ def test_execute__recover_with_state_not_exsit(node_id, pi, interrupter, node, s
 
     runtime.beat.assert_called_once_with(pi.process_id)
     runtime.get_node.assert_called_once_with(node_id)
-    runtime.get_state_or_none.assert_called_once_with(node_id)
+    assert runtime.get_state_or_none.call_args_list == [call(node_id), call(node_id)]
     runtime.node_rerun_limit.assert_not_called()
     runtime.get_execution_data.assert_not_called()
     runtime.add_history.assert_not_called()
@@ -1085,7 +1085,7 @@ def test_execute__recover_exceed_rerun_limit(node_id, pi, interrupter, node, sta
 
 def test_execute__recover_with_execute_result(node_id, pi, interrupter, node, state, recover_point):
     recover_point.state_already_exist = False
-    recover_point.running_node_version = "set_running_return_version"
+    recover_point.running_node_version = state.version
     recover_point.execute_result = ExecuteResult(
         should_sleep=True,
         schedule_ready=False,
@@ -1116,7 +1116,7 @@ def test_execute__recover_with_execute_result(node_id, pi, interrupter, node, st
 
     runtime.beat.assert_called_once_with(pi.process_id)
     runtime.get_node.assert_called_once_with(node_id)
-    runtime.get_state_or_none.assert_called_once_with(node_id)
+    assert runtime.get_state_or_none.call_args_list == [call(node_id), call(node_id)]
     runtime.node_rerun_limit.assert_not_called()
     runtime.get_execution_data.assert_not_called()
     runtime.add_history.assert_not_called()
@@ -1137,7 +1137,7 @@ def test_execute__recover_with_execute_result(node_id, pi, interrupter, node, st
 
 def test_execute__recover_with_set_schedule_done(node_id, pi, interrupter, node, state, recover_point):
     recover_point.state_already_exist = False
-    recover_point.running_node_version = "set_running_return_version"
+    recover_point.running_node_version = state.version
     recover_point.execute_result = ExecuteResult(
         should_sleep=True,
         schedule_ready=True,
@@ -1169,7 +1169,7 @@ def test_execute__recover_with_set_schedule_done(node_id, pi, interrupter, node,
 
     runtime.beat.assert_called_once_with(pi.process_id)
     runtime.get_node.assert_called_once_with(node_id)
-    runtime.get_state_or_none.assert_called_once_with(node_id)
+    assert runtime.get_state_or_none.call_args_list == [call(node_id), call(node_id)]
     runtime.node_rerun_limit.assert_not_called()
     runtime.get_execution_data.assert_not_called()
     runtime.add_history.assert_not_called()

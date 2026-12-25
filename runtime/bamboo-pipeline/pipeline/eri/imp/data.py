@@ -12,12 +12,16 @@ specific language governing permissions and limitations under the License.
 """
 
 import json
+from contextlib import contextmanager
 from typing import Dict, List
+
+from django.db import transaction
 
 from bamboo_engine import metrics, exceptions
 from bamboo_engine.eri import Data, DataInput, ExecutionData, CallbackData
 
 from pipeline.eri import codec
+from pipeline.eri.models import State as DBState
 from pipeline.eri.models import Data as DBData
 from pipeline.eri.models import ExecutionData as DBExecutionData
 from pipeline.eri.models import CallbackData as DBCallbackData
@@ -166,6 +170,17 @@ class DataMixin(SerializerMixin):
             return {}
 
         return self._deserialize(qs[0].outputs, qs[0].outputs_serializer)
+
+    @contextmanager
+    def execution_data_guard(self, node_id: str, version: str):
+        # State owns the version. Keep the row locked until the execution data write commits.
+        with transaction.atomic():
+            current = (
+                DBState.objects.select_for_update().filter(node_id=node_id).values_list("version", flat=True).first()
+            )
+            if current is None or current != version:
+                raise exceptions.StaleExecutionError(node_id, version)
+            yield
 
     @metrics.setup_histogram(metrics.ENGINE_RUNTIME_EXEC_DATA_WRITE_TIME)
     def set_execution_data(self, node_id: str, data: ExecutionData):

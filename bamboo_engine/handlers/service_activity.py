@@ -15,7 +15,7 @@ import logging
 import traceback
 from typing import Any, Dict, List, Optional, Set
 
-from bamboo_engine import metrics, states
+from bamboo_engine import fence, metrics, states
 from bamboo_engine.config import Settings
 from bamboo_engine.context import Context
 from bamboo_engine.eri import (
@@ -34,7 +34,7 @@ from bamboo_engine.eri import (
     Service,
 )
 from bamboo_engine.eri.models.interrupt import ScheduleInterruptPoint
-from bamboo_engine.exceptions import RenderInfrastructureError
+from bamboo_engine.exceptions import RenderInfrastructureError, StaleExecutionError
 from bamboo_engine.handler import ExecuteResult, NodeHandler, ScheduleResult, register_handler
 from bamboo_engine.interrupt import ExecuteKeyPoint, ScheduleKeyPoint
 from bamboo_engine.metrics import (
@@ -193,7 +193,7 @@ class ServiceActivityHandler(NodeHandler):
                 service_data.outputs._loop = loop
                 service_data.outputs._inner_loop = inner_loop
 
-                self.runtime.set_execution_data(node_id=self.node.id, data=service_data)
+                self._save_execution_data(version, service_data)
                 self.runtime.set_state(
                     node_id=self.node.id,
                     version=version,
@@ -271,6 +271,7 @@ class ServiceActivityHandler(NodeHandler):
         else:
             self.runtime.node_enter(root_pipeline_id=root_pipeline_id, node_id=self.node.id)
             self.hook_dispatch(
+                version=version,
                 hook=HookType.NODE_ENTER,
                 root_pipeline_id=root_pipeline_id,
                 service=service,
@@ -280,6 +281,7 @@ class ServiceActivityHandler(NodeHandler):
             try:
                 self.runtime.pre_execute(root_pipeline_id=root_pipeline_id, node_id=self.node.id)
                 self.hook_dispatch(
+                    version=version,
                     hook=HookType.PRE_EXECUTE,
                     root_pipeline_id=root_pipeline_id,
                     service=service,
@@ -291,12 +293,15 @@ class ServiceActivityHandler(NodeHandler):
                 if execute_success:
                     self.runtime.post_execute(root_pipeline_id=root_pipeline_id, node_id=self.node.id)
                     self.hook_dispatch(
+                        version=version,
                         hook=HookType.POST_EXECUTE,
                         root_pipeline_id=root_pipeline_id,
                         service=service,
                         service_data=service_data,
                         root_pipeline_data=root_pipeline_data,
                     )
+            except StaleExecutionError:
+                raise
             except Exception as exc:
                 render_infrastructure_failed = isinstance(exc, RenderInfrastructureError)
                 if render_infrastructure_failed:
@@ -308,6 +313,7 @@ class ServiceActivityHandler(NodeHandler):
                 logger.warning("root_pipeline[%s]service execute fail: %s", process_info.root_pipeline_id, ex_data)
                 self.runtime.node_execute_exception(root_pipeline_id, self.node.id, ex_data=ex_data)
                 self.hook_dispatch(
+                    version=version,
                     hook=HookType.NODE_EXECUTE_EXCEPTION,
                     root_pipeline_id=root_pipeline_id,
                     service=service,
@@ -359,7 +365,7 @@ class ServiceActivityHandler(NodeHandler):
                     )
                     next_node_id = self.node.next_node_id_in_loop(inner_loop)
 
-                self.runtime.set_execution_data(node_id=self.node.id, data=service_data)
+                self._save_execution_data(version, service_data)
 
                 return ExecuteResult(
                     should_sleep=need_schedule,
@@ -390,6 +396,7 @@ class ServiceActivityHandler(NodeHandler):
             if next_node_id is None:
                 self.runtime.node_execute_fail(root_pipeline_id, self.node.id)
                 self.hook_dispatch(
+                    version=version,
                     hook=HookType.NODE_EXECUTE_FAIL,
                     root_pipeline_id=root_pipeline_id,
                     service=service,
@@ -405,7 +412,7 @@ class ServiceActivityHandler(NodeHandler):
                     ignore_boring_set=recover_point is not None,
                 )
 
-                self.runtime.set_execution_data(node_id=self.node.id, data=service_data)
+                self._save_execution_data(version, service_data)
 
                 if not render_infrastructure_failed:
                     context.extract_outputs(
@@ -434,7 +441,7 @@ class ServiceActivityHandler(NodeHandler):
                 ignore_boring_set=recover_point is not None,
             )
 
-            self.runtime.set_execution_data(node_id=self.node.id, data=service_data)
+            self._save_execution_data(version, service_data)
 
             context.extract_outputs(
                 pipeline_id=top_pipeline_id,
@@ -559,6 +566,7 @@ class ServiceActivityHandler(NodeHandler):
             try:
                 self.runtime.pre_schedule(root_pipeline_id=root_pipeline_id, node_id=self.node.id)
                 self.hook_dispatch(
+                    version=schedule.version,
                     hook=HookType.PRE_SCHEDULE,
                     root_pipeline_id=root_pipeline_id,
                     service=service,
@@ -575,12 +583,15 @@ class ServiceActivityHandler(NodeHandler):
                 if schedule_success:
                     self.runtime.post_schedule(root_pipeline_id=root_pipeline_id, node_id=self.node.id)
                     self.hook_dispatch(
+                        version=schedule.version,
                         hook=HookType.POST_SCHEDULE,
                         root_pipeline_id=root_pipeline_id,
                         service=service,
                         service_data=service_data,
                         root_pipeline_data=root_pipeline_data,
                     )
+            except StaleExecutionError:
+                raise
             except Exception as exc:
                 render_infrastructure_failed = isinstance(exc, RenderInfrastructureError)
                 if render_infrastructure_failed:
@@ -589,6 +600,7 @@ class ServiceActivityHandler(NodeHandler):
                 service_data.outputs.ex_data = traceback.format_exc()
                 self.runtime.node_schedule_exception(root_pipeline_id, self.node.id, ex_data=traceback.format_exc())
                 self.hook_dispatch(
+                    version=schedule.version,
                     hook=HookType.NODE_SCHEDULE_EXCEPTION,
                     root_pipeline_id=root_pipeline_id,
                     service=service,
@@ -626,7 +638,7 @@ class ServiceActivityHandler(NodeHandler):
             self.interrupter.check_and_set(
                 ScheduleKeyPoint.SA_SERVICE_SCHEDULE_TIME_ADDED, schedule_times_added=True, from_handler=True
             )
-            self.runtime.set_execution_data(node_id=self.node.id, data=service_data)
+            self._save_execution_data(schedule.version, service_data)
 
             schedule_type = service.schedule_type()
 
@@ -686,6 +698,7 @@ class ServiceActivityHandler(NodeHandler):
             if next_node_id is None:
                 self.runtime.node_schedule_fail(root_pipeline_id, self.node.id)
                 self.hook_dispatch(
+                    version=schedule.version,
                     hook=HookType.NODE_SCHEDULE_FAIL,
                     root_pipeline_id=root_pipeline_id,
                     service=service,
@@ -730,6 +743,10 @@ class ServiceActivityHandler(NodeHandler):
                 recover_point=recover_point,
             )
 
+    def _save_execution_data(self, version: str, data: ExecutionData):
+        with fence.execution_data_guard(self.runtime, self.node.id, version):
+            self.runtime.set_execution_data(node_id=self.node.id, data=data)
+
     def hook_dispatch(
         self,
         hook: HookType,
@@ -739,10 +756,12 @@ class ServiceActivityHandler(NodeHandler):
         root_pipeline_data: ExecutionData,
         callback_data: Optional[CallbackData] = None,
         *args,
+        version: str,
         **kwargs
     ) -> bool:
         """
         hook 分发逻辑
+        :param version: 当前 worker 的节点执行版本
         :param hook: 钩子
         :type hook: HookType
         :param root_pipeline_id: 根 ID
@@ -774,10 +793,10 @@ class ServiceActivityHandler(NodeHandler):
                 if dispatch_success:
                     # hook 执行成功，设置的数据需要保存
                     logger.info("root_pipeline[%s] node(%s) reset service_data", root_pipeline_id, self.node.id)
-                    self.runtime.set_execution_data(node_id=self.node.id, data=service_data)
+                    self._save_execution_data(version, service_data)
                     return True
 
-            except RenderInfrastructureError:
+            except (RenderInfrastructureError, StaleExecutionError):
                 raise
             except Exception:
                 logger.exception(

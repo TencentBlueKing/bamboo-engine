@@ -10,6 +10,7 @@ from mock import MagicMock
 from bamboo_engine import states
 from bamboo_engine.engine import Engine
 from bamboo_engine.eri import Data, ExecutionData, HookType, ScheduleType
+from bamboo_engine.exceptions import RenderInfrastructureError
 from bamboo_engine.handlers.service_activity import ServiceActivityHandler  # noqa
 from bamboo_engine.template import Template, template
 from bamboo_engine.template.render_backend import SubprocessPoolRenderBackend
@@ -34,6 +35,7 @@ def case(request):
     state.node_id = node.id
     state.name = states.READY if phase == "execute" else states.RUNNING
     runtime = MagicMock()
+    del runtime.execution_data_guard  # Exercise the legacy Runtime and its original setter signatures.
     stored = ExecutionData(inputs={}, outputs={})
     runtime.get_process_info.return_value = pi
     runtime.get_state.return_value = state
@@ -241,3 +243,100 @@ def test_recover_hook_render_failure_after_database_interruption(case, monkeypat
     case.runtime.set_next_schedule.assert_not_called()
     if case.phase != "execute":
         assert recovered.check_point.lock_released is True
+
+
+@pytest.mark.parametrize("stage", ["service", "post_hook", "finish_hook", "render_error"])
+def test_late_worker_cannot_replace_retry_data(case, stage):
+    def retry():
+        case.state.version = "retry"
+        case.state.name = states.RUNNING
+        case.stored.inputs = {"biz": "B"}
+        case.stored.outputs = {"job": "B"}
+        return True
+
+    def hook(hook, **kwargs):
+        if stage == "post_hook" and hook in (HookType.POST_EXECUTE, HookType.POST_SCHEDULE):
+            return retry()
+        if hook == HookType.NODE_FINISH:
+            if stage == "render_error":
+                retry()
+                raise RenderInfrastructureError("late failure")
+            if stage == "finish_hook":
+                return retry()
+        return False
+
+    case.service.hook_dispatch.side_effect = hook
+    if stage == "service":
+        case.service.need_schedule.return_value = True
+        case.service.is_schedule_done.return_value = False
+        case.service.execute.side_effect = lambda **kwargs: retry()
+        case.service.schedule.side_effect = lambda **kwargs: retry()
+    case.run(case.new_interrupter())
+    assert case.stored.inputs == {"biz": "B"}
+    assert case.stored.outputs == {"job": "B"}
+    assert case.state.name == states.RUNNING
+    case.runtime.node_execute_exception.assert_not_called()
+    case.runtime.node_schedule_exception.assert_not_called()
+    case.runtime.set_schedule.assert_not_called()
+    case.runtime.set_next_schedule.assert_not_called()
+    case.runtime.finish_schedule.assert_not_called()
+    case.runtime.execute.assert_not_called()
+    case.runtime.sleep.assert_not_called()
+    case.runtime.set_node_snapshot.assert_not_called()
+    if case.phase != "execute":
+        case.runtime.release_schedule_lock.assert_called_once_with(case.schedule.id)
+        case.runtime.expire_schedule.assert_called_once_with(case.schedule.id)
+
+
+@pytest.mark.parametrize("retried", [True, False])
+def test_recover_worker_result_only_for_original_version(case, retried):
+    case.service.need_schedule.return_value = True
+    case.runtime.set_execution_data.side_effect = RetryWriteError()
+    inter = case.new_interrupter()
+    case.run(inter)
+    checkpoint = type(inter.check_point).from_json(inter.latest_recover_point.to_json())
+    if retried:
+        case.state.version = "retry"
+    case.runtime.reset_mock()
+    case.runtime.set_execution_data.side_effect = None
+    case.run(case.new_interrupter(checkpoint))
+    case.service.execute.assert_not_called()
+    case.service.schedule.assert_not_called()
+    if not retried:
+        case.runtime.set_execution_data.assert_called_once()
+        case.runtime.expire_schedule.assert_not_called()
+        return
+    case.runtime.wake_up.assert_not_called()
+    case.runtime.get_service.assert_not_called()
+    case.runtime.set_execution_data.assert_not_called()
+    case.runtime.set_schedule.assert_not_called()
+    case.runtime.execute.assert_not_called()
+    case.runtime.set_next_schedule.assert_not_called()
+    if case.phase != "execute":
+        case.runtime.expire_schedule.assert_called_once_with(case.schedule.id)
+        case.runtime.release_schedule_lock.assert_called_once_with(case.schedule.id)
+
+
+def test_version_changes_during_finish_error_recovery(case, monkeypatch):
+    install_hook(case, monkeypatch, "finish", "plugin", "infrastructure")
+    case.runtime.set_execution_data_outputs.side_effect = RetryWriteError()
+    inter = case.new_interrupter()
+    case.run(inter)
+    checkpoint = inter.latest_recover_point
+    if case.phase != "execute":
+        assert checkpoint.lock_released
+
+    def load_new_outputs(node_id):
+        case.state.version = "retry"
+        return {"job": "B"}
+
+    case.runtime.reset_mock()
+    case.runtime.get_execution_data_outputs.side_effect = load_new_outputs
+    case.run(case.new_interrupter(checkpoint))
+    case.runtime.get_execution_data_outputs.assert_called_once()
+    case.runtime.set_execution_data_outputs.assert_not_called()
+    case.runtime.set_state.assert_not_called()
+    case.runtime.sleep.assert_not_called()
+    case.runtime.release_schedule_lock.assert_not_called()
+    if case.phase != "execute":
+        case.runtime.expire_schedule.assert_called_once_with(case.schedule.id)

@@ -46,6 +46,10 @@ class StateVersionNotMatchError(EngineException):
     pass
 
 
+class StaleExecutionError(StateVersionNotMatchError):
+    """The worker no longer owns the node's execution data."""
+
+
 class TreeInvalidException(EngineException):
     pass
 

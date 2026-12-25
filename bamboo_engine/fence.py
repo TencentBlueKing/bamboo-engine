@@ -14,10 +14,12 @@ specific language governing permissions and limitations under the License.
 # 引擎门禁：派发 execute/schedule 消息时附带令牌，入口据此识别并丢弃过期或重复的消息
 
 import logging
+from contextlib import nullcontext
 from typing import Optional
 
 from . import states
 from .config import Settings
+from .exceptions import StaleExecutionError
 from .metrics import ENGINE_FENCE_DROP
 from .utils.host import get_hostname
 
@@ -163,3 +165,18 @@ def apply_schedule_lock(runtime, schedule_id, token: ScheduleFence) -> Optional[
     if runtime.get_schedule(schedule_id).times == token.schedule_times:
         return False
     return None
+
+
+def execution_data_guard(runtime, node_id: str, version: str):
+    """Keep the original setters for runtimes without an atomic write guard."""
+    guard = getattr(runtime, "execution_data_guard", None)
+    if guard is not None:
+        return guard(node_id, version)
+
+    check_execution_version(runtime.get_state_or_none(node_id), node_id, version)
+    return nullcontext()
+
+
+def check_execution_version(state, node_id: str, version: str):
+    if state is None or state.version != version:
+        raise StaleExecutionError(node_id, version)

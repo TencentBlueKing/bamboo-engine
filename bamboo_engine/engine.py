@@ -16,6 +16,7 @@ specific language governing permissions and limitations under the License.
 import logging
 import random
 import time
+from contextlib import contextmanager
 from functools import wraps
 from typing import Any, Dict, Optional
 
@@ -38,7 +39,7 @@ from .eri import (
     Service,
     State,
 )
-from .exceptions import InvalidOperationError, NotFoundError, RenderInfrastructureError
+from .exceptions import InvalidOperationError, NotFoundError, RenderInfrastructureError, StaleExecutionError
 from .fence import ExecuteFence, ScheduleFence
 from .handler import HandlerFactory
 from .interrupt import ExecuteInterrupter, ExecuteKeyPoint, InterruptException, ScheduleInterrupter, ScheduleKeyPoint
@@ -769,6 +770,7 @@ class Engine:
         service: Optional[Service] = None,
         callback_data: Optional[CallbackData] = None,
         *args,
+        execution_version: Optional[str] = None,
         **kwargs,
     ):
         """
@@ -812,6 +814,10 @@ class Engine:
             return
 
         state: State = self.runtime.get_state(node_id)
+        if execution_version is None:
+            execution_version = state.version
+        else:
+            fence.check_execution_version(state, node_id, execution_version)
         service.setup_runtime_attributes(
             id=node.id,
             version=state.version,
@@ -840,7 +846,10 @@ class Engine:
                 HookType.NODE_SCHEDULE_EXCEPTION.value,
             ]:
                 # 保存数据
-                self.runtime.set_execution_data(node_id=node.id, data=service_data)
+                with fence.execution_data_guard(self.runtime, node.id, execution_version):
+                    self.runtime.set_execution_data(node_id=node.id, data=service_data)
+        except StaleExecutionError:
+            raise
         except RenderInfrastructureError:
             # Other operation hooks retain their historical best-effort behavior.
             if hook == HookType.NODE_FINISH:
@@ -890,7 +899,8 @@ class Engine:
         # The checkpoint above also covers interruptions while reading/writing the outputs or state.
         saved_outputs = self.runtime.get_execution_data_outputs(node_id)
         saved_outputs.update(outputs)
-        self.runtime.set_execution_data_outputs(node_id, saved_outputs)
+        with fence.execution_data_guard(self.runtime, node_id, version):
+            self.runtime.set_execution_data_outputs(node_id, saved_outputs)
         self.runtime.set_state(
             node_id=node_id,
             version=version,
@@ -900,6 +910,24 @@ class Engine:
             ignore_boring_set=interrupter.recover_point is not None,
         )
         return result
+
+    @contextmanager
+    def _discard_stale_execution(self, interrupter, schedule_id=None):
+        try:
+            yield
+        except StaleExecutionError as exc:
+            logger.info("Discard stale worker for node and version %s", exc)
+            if schedule_id is not None:
+                self._expire_stale_schedule(schedule_id, interrupter)
+
+    def _expire_stale_schedule(self, schedule_id, interrupter):
+        self.runtime.expire_schedule(schedule_id)
+        # A recovery can resume after the original worker already released the lock.
+        point, recovered = interrupter.check_point, interrupter.recover_point
+        if point.lock_released or (recovered and recovered.lock_released):
+            return
+        if point.lock_get or (recovered and recovered.lock_get):
+            self.runtime.release_schedule_lock(schedule_id)
 
     # engine event
     @setup_gauge(ENGINE_RUNNING_PROCESSES)
@@ -935,9 +963,11 @@ class Engine:
             )
 
         current_node_id = node_id
-        with interrupter():
+        with interrupter(), self._discard_stale_execution(interrupter):
             process_info = self.runtime.get_process_info(process_id)
             recovery_version = getattr(interrupter.recover_point, "running_node_version", None)
+            if recovery_version:
+                fence.check_execution_version(self.runtime.get_state_or_none(node_id), node_id, recovery_version)
             if Settings.SYNC_ADVANCE_CHECKPOINT_ENABLED and recovery_version:
                 # A delayed database-interrupt retry must not wake a released process or
                 # re-enter an already persisted handler. Let checkpoint recovery handle it.
@@ -1015,6 +1045,10 @@ class Engine:
 
                 node = self.runtime.get_node(current_node_id)
                 node_state = self.runtime.get_state_or_none(current_node_id)
+                if interrupter.recover_point and interrupter.recover_point.running_node_version:
+                    fence.check_execution_version(
+                        node_state, current_node_id, interrupter.recover_point.running_node_version
+                    )
 
                 if interrupter.recover_point and getattr(
                     interrupter.recover_point.handler_data, "render_infrastructure_failed", False
@@ -1062,7 +1096,8 @@ class Engine:
 
                             exec_outputs["ex_data"] = "node execution exceed rerun limit {}".format(rerun_limit)
 
-                            self.runtime.set_execution_data_outputs(current_node_id, exec_outputs)
+                            with fence.execution_data_guard(self.runtime, current_node_id, node_state.version):
+                                self.runtime.set_execution_data_outputs(current_node_id, exec_outputs)
 
                             self.runtime.sleep(process_id)
 
@@ -1203,6 +1238,7 @@ class Engine:
                                 root_pipeline_id=process_info.root_pipeline_id,
                                 node_id=node.id,
                                 hook=HookType.NODE_FINISH,
+                                execution_version=version,
                                 node=node,
                             )
                     except RenderInfrastructureError as exc:
@@ -1329,7 +1365,7 @@ class Engine:
 
         root_pipeline_id = ""
 
-        with interrupter():
+        with interrupter(), self._discard_stale_execution(interrupter, schedule_id):
             process_info = self.runtime.get_process_info(process_id)
             root_pipeline_id = process_info.root_pipeline_id
 
@@ -1362,12 +1398,9 @@ class Engine:
                 return
 
             # 检查 schedule 是否过期
-            version_mismatch = False
-            if interrupter.recover_point and interrupter.recover_point.version_mismatch is not None:
-                version_mismatch = interrupter.recover_point.version_mismatch
-            elif state.version != schedule.version:
-                version_mismatch = True
-
+            version_mismatch = state.version != schedule.version or bool(
+                interrupter.recover_point and interrupter.recover_point.version_mismatch
+            )
             interrupter.check_and_set(ScheduleKeyPoint.VERSION_MISMATCH_CHECKED, version_mismatch=version_mismatch)
             if version_mismatch:
                 logger.info(
@@ -1378,7 +1411,7 @@ class Engine:
                     schedule.version,
                     state.version,
                 )
-                self.runtime.expire_schedule(schedule_id)
+                self._expire_stale_schedule(schedule_id, interrupter)
                 return
 
             # 检查节点状态是否合法
@@ -1587,6 +1620,7 @@ class Engine:
                         root_pipeline_id=process_info.root_pipeline_id,
                         node_id=node.id,
                         hook=HookType.NODE_FINISH,
+                        execution_version=schedule.version,
                         node=node,
                         callback_data=callback_data,
                     )
@@ -1594,6 +1628,8 @@ class Engine:
                     schedule_result = self._fail_rendering(
                         node.id, schedule.version, state.loop, state.inner_loop, interrupter, exc, scheduling=True
                     )
+                except StaleExecutionError:
+                    raise
                 except Exception:
                     # Preserve the old completion behavior for ordinary runtime hook errors.
                     self.runtime.finish_schedule(schedule_id)
