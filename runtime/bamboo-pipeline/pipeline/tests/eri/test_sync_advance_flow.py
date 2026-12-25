@@ -144,6 +144,26 @@ class SyncAdvanceFlowTestCase(TransactionTestCase):
                 self.assertEqual(self.state_name(b), states.FINISHED)
                 self.assertEqual(FlowControl.executed, Counter({a: 1, b: 1}))
 
+    def test_appoint_pause_rejects_running_node_and_preserves_next_appointment(self):
+        pipeline, a, b = self.build()
+        results = []
+
+        def appoint():
+            results.append(api.pause_node_appoint(self.runtime, a).result)
+            results.append(api.pause_node_appoint(self.runtime, b).result)
+
+        FlowControl.actions[a] = appoint
+        self.run_pipeline(pipeline)
+        self.assertEqual(results, [False, True])
+        self.assertEqual(self.state_name(a), states.FINISHED)
+        self.assertEqual(self.state_name(b), states.SUSPENDED)
+        self.assertEqual(Process.objects.get(root_pipeline_id=pipeline["id"]).suspended_by, b)
+
+        self.assertTrue(api.resume_node_appoint(self.runtime, b).result)
+        self.drain()
+        self.assertEqual(self.state_name(pipeline["id"]), states.FINISHED)
+        self.assertEqual(FlowControl.executed, Counter({a: 1, b: 1}))
+
     def test_revoke_while_sync_node_running_ends_process(self):
         for enabled in (False, True):
             with self.subTest(checkpoint=enabled), mock.patch.object(
