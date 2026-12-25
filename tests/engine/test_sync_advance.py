@@ -88,6 +88,7 @@ def test_interrupt_retry_reuses_result_and_competes_again(node_id, pi, interrupt
     runtime.batch_get_state_name.return_value = {"root": states.RUNNING}
     runtime.get_node.return_value = node
     runtime.get_state_or_none.return_value = state
+    runtime.get_state.return_value = state
     runtime.child_process_finish.return_value = False
     runtime.wake_sync_recovery.return_value = woke
     runtime.prepare_sync_advance.return_value = True
