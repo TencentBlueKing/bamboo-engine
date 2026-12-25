@@ -23,6 +23,8 @@ from . import fence, states, validator
 from .config import Settings
 from .eri import (
     CallbackData,
+    ContextValue,
+    ContextValueType,
     DataInput,
     EngineRuntimeInterface,
     ExecuteResult,
@@ -372,33 +374,17 @@ class Engine:
 
         self._add_history(node_id, state)
         loop_outputs_key = node.loop_outputs_key
-        # 判断当前节点是否是循环节点
         if node.loop_enabled and loop_outputs_key:
             pipeline_id = process_info.top_pipeline_id
-            # 兼容 loop_outputs_key 是字符串或列表的情况
             loop_outputs = self.runtime.get_context_values(pipeline_id, {loop_outputs_key})
-
-            # 如果有输出参数，根据重试类型进行不同的处理
             if loop_outputs:
-                from bamboo_engine.eri.models.runtime import (
-                    ContextValue,
-                    ContextValueType,
-                )
-
-                updated_context_values = []
-                # 如果是循环重试，删除列表中的最后一个元素
-                if loop_retry:
-                    new_value = loop_outputs[0].value[:-1]
-                # 如果是节点重试，将列表清空
-                else:
-                    new_value = []
-
-                # 创建更新后的ContextValue
-                updated_context_values.append(
-                    ContextValue(key=loop_outputs_key, type=ContextValueType.PLAIN, value=new_value)
-                )
-
-                self.runtime.update_context_values(pipeline_id, updated_context_values)
+                outputs = loop_outputs[0].value
+                # 强制失败等场景可能尚未追加本轮输出，循环内重试只能移除属于本轮的末项。
+                last = outputs[-1] if isinstance(outputs, list) and outputs else None
+                if not loop_retry or (isinstance(last, dict) and last.get("inner_loop") == state.inner_loop):
+                    value = outputs[:-1] if loop_retry else []
+                    updated = ContextValue(key=loop_outputs_key, type=ContextValueType.PLAIN, value=value)
+                    self.runtime.update_context_values(pipeline_id, [updated])
 
         self.runtime.pre_retry_node(node_id, data)
         self.hook_dispatch(

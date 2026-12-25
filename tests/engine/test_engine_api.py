@@ -400,6 +400,41 @@ def test_retry_node():
     runtime.post_retry_node.assert_called_once_with(node_id, data)
 
 
+@pytest.mark.parametrize(
+    "outputs, loop_retry, expected",
+    [
+        ([{"inner_loop": 1, "result": True}], True, None),
+        ([{"inner_loop": 1}, {"inner_loop": 3, "result": False}], True, [{"inner_loop": 1}]),
+        ([{"task_id": 1}], True, None),
+        ([], True, None),
+        ([{"inner_loop": 1}, {"inner_loop": 2}], False, []),
+    ],
+)
+def test_retry_node_loop_outputs(outputs, loop_retry, expected):
+    runtime = MagicMock()
+    node = runtime.get_node.return_value
+    node.loop_enabled = True
+    node.loop_outputs_key = "results"
+    node.loop_times = 3
+    state = runtime.get_state.return_value
+    state.name = states.FAILED
+    state.inner_loop = 3
+    runtime.get_sleep_process_info_with_current_node_id.return_value.top_pipeline_id = "parent"
+    runtime.get_context_values.return_value = [MagicMock(value=outputs)]
+
+    Engine(runtime).retry_node("nid", loop_retry=loop_retry)
+
+    if expected is None:
+        runtime.update_context_values.assert_not_called()
+    else:
+        runtime.update_context_values.assert_called_once()
+        pipeline_id, values = runtime.update_context_values.call_args.args
+        assert pipeline_id == "parent"
+        assert [(value.key, value.value) for value in values] == [("results", expected)]
+    assert runtime.set_state.call_args.kwargs["to_state"] == (states.LOOP_READY if loop_retry else states.READY)
+    runtime.execute.assert_called_once()
+
+
 def test_retry_node__state_is_not_failed():
     node_id = "nid"
     data = {}
