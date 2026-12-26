@@ -34,7 +34,7 @@ class StrictNodeVisitor(ast.NodeVisitor):
         "socket": dir(__import__("socket")),
         "webbrowser": dir(__import__("webbrowser")),
         "threading": dir(__import__("threading")),
-        "sqlite3": dir(__import__("threading")),
+        "sqlite3": dir(__import__("sqlite3")),
         "signal": dir(__import__("signal")),
         "imaplib": dir(__import__("imaplib")),
         "fcntl": dir(__import__("fcntl")),
@@ -75,11 +75,28 @@ class StrictNodeVisitor(ast.NodeVisitor):
         BLACK_LIST_METHODS.extend(methods)
     BLACK_LIST_METHODS = set(BLACK_LIST_METHODS)
 
+    exception_class = ForbiddenMakoTemplateException
     WHITE_LIST_MODULES = ["datetime", "re", "random", "json", "math"]
+
+    # 部分公开成员与其他模块导出的名称重名，按声明来源区分。
+    MODULE_MEMBERS = {
+        "datetime": {"datetime", "date", "time", "timedelta", "timezone"},
+        "random": {"random"},
+        "re": {"compile"},
+    }
 
     def __init__(self, black_list_methods=None, white_list_modules=None):
         self.black_list_methods = black_list_methods or self.BLACK_LIST_METHODS
         self.white_list_modules = white_list_modules or self.WHITE_LIST_MODULES
+        # 记录名称来源。直接导入的成员没有模块级成员规则。
+        self.imports = {}
+
+    def visit_Module(self, node):
+        # 同一个 visitor 可以校验多个独立的语法树。
+        try:
+            self.generic_visit(node)
+        finally:
+            self.imports.clear()
 
     @staticmethod
     def is_white_list_ast_obj(ast_obj: _ast.AST) -> bool:
@@ -95,21 +112,53 @@ class StrictNodeVisitor(ast.NodeVisitor):
 
         return False
 
-    def visit_Attribute(self, node):
-        if self.is_white_list_ast_obj(node):
-            return
+    def _allowed_member(self, module, name):
+        if name.startswith("_") or name == "*":
+            return False
+        if name not in self.black_list_methods:
+            return True
+        return self.black_list_methods is self.BLACK_LIST_METHODS and name in self.MODULE_MEMBERS.get(module, ())
 
+    def visit_Attribute(self, node):
+        if isinstance(node.value, ast.Name) and node.value.id in self.imports:
+            if not self._allowed_member(self.imports[node.value.id], node.attr):
+                raise self.exception_class("Mako template forbidden.")
+            return
+        if self.is_white_list_ast_obj(node) and "re" in self.white_list_modules:
+            if self.black_list_methods is self.BLACK_LIST_METHODS:
+                return
         if node.attr in self.black_list_methods or node.attr.startswith("_"):
-            raise ForbiddenMakoTemplateException("Mako template forbidden.")
+            raise self.exception_class("Mako template forbidden.")
+        self.generic_visit(node)
 
     def visit_Name(self, node):
+        if not isinstance(node.ctx, ast.Load):
+            self.imports.pop(node.id, None)
+        elif node.id in self.imports and self.imports[node.id] is None:
+            return
         if node.id in self.black_list_methods or node.id.startswith("_"):
-            raise ForbiddenMakoTemplateException("Mako template forbidden.")
+            raise self.exception_class("Mako template forbidden.")
+
+    def _bind(self, alias, module):
+        name = alias.asname or alias.name
+        if name.startswith("_"):
+            raise self.exception_class("Mako template forbidden.")
+        if name in self.black_list_methods and (
+            name != alias.name or self.black_list_methods is not self.BLACK_LIST_METHODS
+        ):
+            raise self.exception_class("Mako template forbidden.")
+        self.imports[name] = module
 
     def visit_Import(self, node):
-        for name in node.names:
-            if name.name not in self.white_list_modules:
-                raise ForbiddenMakoTemplateException("Mako template forbidden.")
+        for alias in node.names:
+            if alias.name not in self.white_list_modules:
+                raise self.exception_class("Mako template forbidden.")
+            self._bind(alias, alias.name)
 
     def visit_ImportFrom(self, node):
-        self.visit_Import(node)
+        if node.level or not node.module or node.module not in self.white_list_modules:
+            raise self.exception_class("Mako template forbidden.")
+        for alias in node.names:
+            if not self._allowed_member(node.module, alias.name):
+                raise self.exception_class("Mako template forbidden.")
+            self._bind(alias, module=None)
