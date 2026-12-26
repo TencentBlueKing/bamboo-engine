@@ -12,6 +12,7 @@ specific language governing permissions and limitations under the License.
 """
 
 import logging
+from contextlib import nullcontext
 
 import mock
 import pytest
@@ -31,6 +32,7 @@ from bamboo_engine.eri import (
     State,
 )
 from bamboo_engine.eri.models.interrupt import ScheduleInterruptPoint
+from bamboo_engine.exceptions import InvalidOperationError
 from bamboo_engine.handler import ExecuteResult, ScheduleResult
 from bamboo_engine.interrupt import (
     ExecuteInterrupter,
@@ -617,3 +619,128 @@ def test_skip_conditional_parallel_gateway_refreshes_version_before_dispatch(pi)
     runtime.execute.assert_called_once_with(
         process_id=3, node_id="n3", root_pipeline_id="root", parent_pipeline_id="root"
     )
+
+
+def test_pause_and_resume_use_the_observed_state():
+    runtime = MagicMock(supports_pause_guard=True)
+    engine = Engine(runtime)
+    running = make_state("root", "v1")
+    paused = make_state("root", "v1", states.SUSPENDED)
+    runtime.get_state_or_none.return_value = running
+    runtime.get_state.return_value = paused
+
+    engine.pause_pipeline("root")
+    runtime.set_state.assert_called_once_with(node_id="root", to_state=states.SUSPENDED, expected_state=running)
+    engine.resume_pipeline("root")
+    runtime.resume_suspended.assert_called_once_with(paused, states.RUNNING)
+    runtime.execute.assert_not_called()
+
+
+def test_appointment_resume_only_accepts_an_unstarted_node(node):
+    runtime = MagicMock(supports_pause_guard=True)
+    runtime.get_node.return_value = node
+    runtime.get_process_id_with_current_node_id.return_value = None
+    ready = make_state(node.id, "v1", states.READY)
+    paused = make_state(node.id, "v1", states.SUSPENDED)
+    runtime.get_state_or_none.side_effect = [ready, paused, ready]
+    engine = Engine(runtime)
+
+    engine.pause_node_appoint(node.id)
+    runtime.set_state.assert_called_once_with(node_id=node.id, to_state=states.SUSPENDED, expected_state=ready)
+    engine.resume_node_appoint(node.id)
+    with pytest.raises(InvalidOperationError, match="no pending pause"):
+        engine.resume_node_appoint(node.id)
+    runtime.resume_suspended.assert_called_once_with(paused, states.READY)
+
+
+def test_appointment_cancelled_during_registration_starts_once(pi, node):
+    runtime = loop_runtime(pi, node)
+    runtime.supports_pause_guard = True
+    runtime.get_state_or_none.side_effect = [
+        make_state(node.id, "v", states.SUSPENDED),
+        make_state(node.id, "v", states.READY),
+    ]
+    runtime.suspend_if_paused.return_value = False
+
+    run_node(runtime, pi, {}, poll_result())
+
+    runtime.suspend_if_paused.assert_called_once_with(pi.process_id, node.id, node.id)
+    runtime.set_state.assert_called_once()
+    assert runtime.set_state.call_args.kwargs["expected_state"].name == states.READY
+    runtime.schedule.assert_called_once()
+
+
+def test_retry_message_cannot_reclaim_async_wait(emit, enforce, pi):
+    class GuardedRuntime(MagicMock):
+        def node_operation_guard(self, process_id, state):
+            return nullcontext(after_commit.append)
+
+        def execute_claim_guard(self, process_id, node_id):
+            return nullcontext(make_state(node_id, "new", states.RUNNING))
+
+    after_commit = []
+    runtime = GuardedRuntime()
+    runtime.get_node.return_value.loop_enabled = False
+    runtime.get_state.return_value = make_state("nid", "old", states.FAILED)
+    runtime.get_sleep_process_info_with_current_node_id.return_value = pi
+    runtime.set_state.return_value = "new"
+    runtime.get_process_info.return_value = pi
+
+    Engine(runtime).retry_node("nid")
+    runtime.execute.assert_not_called()
+    after_commit.pop()()
+    headers = runtime.execute.call_args.kwargs["headers"]
+    assert headers["fence"] == {"from_node": "nid", "from_version": "new", "before_start": True}
+    run_execute(runtime, pi, headers)
+    runtime.wake_up_if_sleeping_at.assert_not_called()
+    runtime.wake_up.assert_not_called()
+    runtime.beat.assert_not_called()
+
+
+def test_gateway_publish_error_still_dispatches_other_branch(emit, pi):
+    runtime = MagicMock()
+    gateway = runtime.get_node.return_value
+    gateway.type = NodeType.ConditionalParallelGateway
+    gateway.targets = {"f1": "n3", "f2": "n4"}
+    gateway.converge_gateway_id = "cg"
+    runtime.get_state.return_value = make_state("cpg", "v", states.FAILED)
+    runtime.get_sleep_process_info_with_current_node_id.return_value = pi
+    runtime.fork.return_value = [
+        DispatchProcess(process_id=3, node_id="n3"),
+        DispatchProcess(process_id=4, node_id="n4"),
+    ]
+    runtime.batch_get_state_version.return_value = {"n4": "prev"}
+    runtime.execute.side_effect = [OSError("publish failed"), None]
+
+    with pytest.raises(OSError, match="publish failed"):
+        Engine(runtime).skip_conditional_parallel_gateway("cpg", ["f1", "f2"], "cg")
+
+    assert [c.kwargs["process_id"] for c in runtime.execute.call_args_list] == [3, 4]
+    assert runtime.execute.call_args.kwargs["headers"]["fence"] == {"from_node": "n4", "from_version": "prev"}
+    runtime.post_skip_conditional_parallel_gateway.assert_not_called()
+
+
+@pytest.mark.parametrize("version, name", [("v", states.FINISHED), ("new", states.RUNNING)])
+def test_callback_rechecks_state_after_lock(pi, node, version, name):
+    schedule = make_schedule(schedule_type=ScheduleType.MULTIPLE_CALLBACK)
+    runtime = schedule_runtime(pi, node, schedule)
+    runtime.get_state.side_effect = [make_state(node.id, "v"), make_state(node.id, version, name)]
+    interrupter = ScheduleInterrupter(
+        runtime=runtime,
+        process_id=pi.process_id,
+        current_node_id=node.id,
+        schedule_id=schedule.id,
+        callback_data_id=7,
+        check_point=ScheduleInterruptPoint(name=ScheduleKeyPoint.ENTRY),
+        recover_point=None,
+        headers={},
+    )
+
+    Engine(runtime).schedule(pi.process_id, node.id, schedule.id, interrupter, {}, callback_data_id=7)
+
+    runtime.get_callback_data.assert_not_called()
+    runtime.release_schedule_lock.assert_called_once_with(schedule.id)
+    if version != schedule.version:
+        runtime.expire_schedule.assert_called_once_with(schedule.id)
+    else:
+        runtime.expire_schedule.assert_not_called()
