@@ -53,6 +53,9 @@ BLOCKER_CASE_NOT_FOUND = "case not found"
 BLOCKER_NOT_OPEN = "case is not open"
 BLOCKER_NOT_REPLAYABLE = "stuck type is not replayable"
 BLOCKER_SHAPE_GONE = "shape no longer holds"
+BLOCKER_S1_COMPLETION = "S1 preview only: this run lacks proof of output handling, finalization and actual target"
+BLOCKER_S1_SCHEDULE = "no matching schedule for this process, node and version"
+BLOCKER_S1_LOCK = "schedule lock is still held"
 BLOCKER_SUCCESSOR = "successor node is not unique"
 BLOCKER_CALLBACK_SCHEDULING = "callback schedule is running"
 BLOCKER_MULTIPLE_CALLBACKS = "more than one callback was lost on this node"
@@ -103,8 +106,16 @@ def _signature_message(case):
     fingerprint = "{}:{}:{}:{}".format(case.stuck_type, process_id, node_id, version)
     if case.stuck_type in (EXECUTE_DISPATCH_LOST, SYNC_ADVANCE_STALLED):
         targets = related.get("next_node_ids") or []
+        blockers = []
+        if case.stuck_type == EXECUTE_DISPATCH_LOST:
+            if evidence.get("schedule_process_id") != process_id:
+                blockers.append(BLOCKER_S1_SCHEDULE)
+            if evidence.get("scheduling"):
+                blockers.append(BLOCKER_S1_LOCK)
+            if not targets or not targets[0]:
+                return fingerprint, None, blockers + ["missing successor node"]
         if len(targets) != 1:
-            return fingerprint, None, [BLOCKER_SUCCESSOR]
+            return fingerprint, None, blockers + [BLOCKER_SUCCESSOR]
         if case.stuck_type == SYNC_ADVANCE_STALLED:
             if not Settings.SYNC_ADVANCE_CHECKPOINT_ENABLED or not (fence.emit_enabled() and fence.enforce_enabled()):
                 return fingerprint, None, ["sync advance checkpoint and both fence switches must be enabled"]
@@ -115,7 +126,7 @@ def _signature_message(case):
         message = _execute_message(process_id, targets[0], node_id, version)
         if case.stuck_type == SYNC_ADVANCE_STALLED:
             message["sync_advance"] = True
-        return fingerprint, message, []
+        return fingerprint, message, blockers
     if case.stuck_type == PARENT_WAKEUP_LOST:
         return fingerprint, _execute_message(process_id, related["converge_gateway_id"], node_id, version), []
     if case.stuck_type == CHILD_START_LOST:
@@ -153,15 +164,21 @@ def _callback_message(case):
     return fingerprint, message, []
 
 
-def _safety_blockers(message, trigger, confirm_risk):
+def _completion_blockers(case, blockers):
+    # FINISHED 和静态出边无法证明本轮已收尾，循环还可能回到自身。旧计划同样需要此校验。
+    if case.stuck_type == EXECUTE_DISPATCH_LOST and BLOCKER_S1_COMPLETION not in blockers:
+        return [BLOCKER_S1_COMPLETION] + blockers
+    return blockers
+
+
+def _safety_blockers(message, can_confirm, confirm_risk):
     if message["kind"] not in FENCED_KINDS:
         return []
     if not fence.enforce_enabled():
         return [BLOCKER_ENFORCE_OFF]
-    manual = trigger == DiagnosticRecovery.TRIGGER_MANUAL
-    if fence.emit_enabled() or (manual and confirm_risk):
+    if fence.emit_enabled() or (can_confirm and confirm_risk):
         return []
-    return [BLOCKER_RISK if manual else BLOCKER_EMIT_OFF]
+    return [BLOCKER_RISK if can_confirm else BLOCKER_EMIT_OFF]
 
 
 def _skip_origin(case):
@@ -193,10 +210,13 @@ def plan_replay(case, trigger=DiagnosticRecovery.TRIGGER_MANUAL, confirm_risk=Fa
         return ReplayPlan(case, "", None, [BLOCKER_NOT_REPLAYABLE])
     build = _callback_message if case.stuck_type == CALLBACK_DISPATCH_LOST else _signature_message
     fingerprint, message, blockers = build(case)
+    if fingerprint:
+        blockers = _completion_blockers(case, blockers)
     if message is not None:
-        blockers = _safety_blockers(message, trigger, confirm_risk)
+        can_confirm = trigger == DiagnosticRecovery.TRIGGER_MANUAL and case.stuck_type != EXECUTE_DISPATCH_LOST
+        blockers.extend(_safety_blockers(message, can_confirm, confirm_risk))
         if _skip_origin(case):
-            if trigger != DiagnosticRecovery.TRIGGER_MANUAL:
+            if not can_confirm:
                 blockers.append(BLOCKER_SKIP_ORIGIN)
             elif not confirm_risk:
                 blockers.append(BLOCKER_SKIP_RISK)
@@ -205,7 +225,11 @@ def plan_replay(case, trigger=DiagnosticRecovery.TRIGGER_MANUAL, confirm_risk=Fa
     return ReplayPlan(case, fingerprint, message, blockers)
 
 
-def dispatch(message):
+def dispatch(message, stuck_type=None):
+    # 旧版裸 execute 消息无法区分 S1、S5 和 S6。S7 仍须通过下方检查点校验。
+    if message["kind"] == KIND_EXECUTE and not message.get("sync_advance"):
+        if stuck_type not in (PARENT_WAKEUP_LOST, CHILD_START_LOST):
+            raise ValueError(BLOCKER_S1_COMPLETION)
     headers = {} if message.get("fence") is None else {fence.FENCE_HEADER: dict(message["fence"])}
     runtime = _runtime()
     if message.get("sync_advance"):
@@ -263,8 +287,14 @@ def record(plan, trigger, mode, status, operator="", detail=None):
 
 def apply_plan(plan, trigger, operator=""):
     """派发一个没有阻断的计划并记台账，返回 (记录, 派发失败时的错误信息)。"""
+    blockers = _completion_blockers(plan.case, list(plan.blockers))
+    if blockers:
+        status = DiagnosticRecovery.STATUS_BLOCKED
+        recovery = record(plan, trigger, MODE_APPLY, status, operator, {"blockers": blockers})
+        record_recovery(plan.case.stuck_type, trigger, status)
+        return recovery, "; ".join(blockers)
     try:
-        dispatch(plan.message)
+        dispatch(plan.message, plan.case.stuck_type)
     except Exception as err:
         logger.exception("[pipeline_diagnostics_recovery] dispatch failed: case=%s", plan.case.id)
         detail = {"blockers": [BLOCKER_DISPATCH_FAILED], "error": str(err)}

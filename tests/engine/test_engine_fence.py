@@ -600,6 +600,7 @@ def test_skip_conditional_parallel_gateway_refreshes_version_before_dispatch(pi)
     node = MagicMock()
     node.type = NodeType.ConditionalParallelGateway
     node.targets = {"f1": "n3"}
+    node.converge_gateway_id = "cg"
     state = MagicMock()
     state.node_id = "cpg"
     state.name = states.FAILED

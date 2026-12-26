@@ -541,7 +541,7 @@ def test_schedule__has_callback_data(node_id, state, pi, version, schedule, node
     runtime.apply_schedule_lock.assert_called_once_with(schedule.id)
     runtime.schedule.assert_not_called()
     runtime.get_schedule.assert_called_once_with(schedule.id)
-    runtime.get_state.assert_called_once_with(node_id)
+    assert runtime.get_state.call_args_list == [call(node_id), call(node_id)]
     runtime.get_node.assert_called_once_with(node_id)
     runtime.get_callback_data.assert_called_once_with(callback_data.id)
     handler.schedule.assert_called_once_with(

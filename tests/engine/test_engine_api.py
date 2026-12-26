@@ -854,6 +854,7 @@ def test_skip_conditional_parallel_gateway():
     node.id = node_id
     node.type = NodeType.ConditionalParallelGateway
     node.targets = {"flow_1": child_1_id, "flow_2": child_2_id}
+    node.converge_gateway_id = converge_gateway_id
 
     state = MagicMock()
     state.node_id = node_id
@@ -938,6 +939,30 @@ def test_skip_conditional_parallel_gateway():
         ]
     )
     runtime.post_skip_conditional_parallel_gateway.assert_called_once_with(node_id, flow_ids, converge_gateway_id)
+
+
+@pytest.mark.parametrize(
+    "flow_ids,converge",
+    [(None, "cg"), ([], "cg"), ("f1", "cg"), (["f1", "f1"], "cg"), (["bad"], "cg"), ([{}], "cg"), (["f1"], "cg2")],
+)
+def test_skip_conditional_parallel_gateway_rejects_invalid_selection_before_writes(flow_ids, converge):
+    runtime = MagicMock()
+    gateway = runtime.get_node.return_value
+    gateway.type = NodeType.ConditionalParallelGateway
+    gateway.converge_gateway_id = "cg"
+    gateway.targets = {"f1": "a"}
+    runtime.get_state.return_value.name = states.FAILED
+
+    with pytest.raises(exceptions.InvalidOperationError):
+        Engine(runtime).skip_conditional_parallel_gateway("gateway", flow_ids, converge)
+
+    runtime.pre_skip_conditional_parallel_gateway.assert_not_called()
+    runtime.sleep.assert_not_called()
+    runtime.fork.assert_not_called()
+    runtime.join.assert_not_called()
+    runtime.add_history.assert_not_called()
+    runtime.set_state.assert_not_called()
+    runtime.execute.assert_not_called()
 
 
 def test_skip_conditional_parallel_gateway__node_type_not_fit():

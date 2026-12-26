@@ -12,16 +12,21 @@ specific language governing permissions and limitations under the License.
 """
 
 import json
+import logging
+from contextlib import contextmanager
 from typing import Dict, List, Optional
 
 from django.conf import settings
 from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
-from pipeline.eri.models import Process
+from pipeline.eri.models import Process, State
 
-from bamboo_engine import metrics, states
+from bamboo_engine import fence, metrics, states
 from bamboo_engine.eri import DispatchProcess, ProcessInfo, SuspendedProcessInfo
+from bamboo_engine.exceptions import InvalidOperationError
+
+logger = logging.getLogger(__name__)
 
 
 class ProcessMixin:
@@ -43,6 +48,13 @@ class ProcessMixin:
         """
         Process.objects.filter(id=process_id).update(asleep=False)
 
+    @contextmanager
+    def execute_claim_guard(self, process_id: int, node_id: str):
+        # Keep the state check and wake in one critical section, in the same order as resume and retry.
+        with transaction.atomic():
+            Process.objects.select_for_update().filter(pk=process_id).exists()
+            yield State.objects.select_for_update().filter(node_id=node_id).first()
+
     def wake_up_if_sleeping_at(self, process_id: int, node_id: str) -> bool:
         """
         仅当进程存活、处于休眠且当前节点为 node_id 时将其唤醒，返回是否唤醒成功
@@ -54,7 +66,9 @@ class ProcessMixin:
         :return: 是否唤醒成功
         :rtype: bool
         """
-        qs = Process.objects.filter(id=process_id, asleep=True, dead=False, current_node_id=node_id)
+        qs = Process.objects.filter(
+            id=process_id, asleep=True, dead=False, suspended=False, frozen=False, current_node_id=node_id
+        )
         return qs.update(asleep=False) == 1
 
     def get_current_node_id(self, process_id: int) -> Optional[str]:
@@ -88,6 +102,70 @@ class ProcessMixin:
         :type by: str
         """
         Process.objects.filter(id=process_id).update(suspended=True, suspended_by=by)
+
+    def suspend_if_paused(self, process_id: int, node_id: str, by: str) -> bool:
+        """Return False only when this worker must recheck the flow stack."""
+        with transaction.atomic():
+            process = Process.objects.select_for_update().get(id=process_id)
+            if process.dead or process.frozen or process.suspended or process.current_node_id != node_id:
+                return True
+            # A resume updates this same row before looking for waiting processes.
+            if State.objects.select_for_update().get(node_id=by).name != states.SUSPENDED:
+                return False
+            if by == node_id:
+                self.set_state_root_and_parent(
+                    node_id, process.root_pipeline_id, json.loads(process.pipeline_stack)[-1]
+                )
+            self.suspend(process_id, by)
+            return True
+
+    def resume_suspended(self, state, to_state: str):
+        """Read registrations after the transition commits, even inside a caller transaction."""
+        with transaction.atomic():
+            self.set_state(node_id=state.node_id, to_state=to_state, expected_state=state)
+            transaction.on_commit(lambda: self._resume_waiters(state.node_id))
+
+    def _resume_waiters(self, by: str):
+        error = None
+        waiting = Process.objects.filter(suspended=True, suspended_by=by).values_list("id", flat=True)
+        for process_id in waiting.order_by("id").iterator(chunk_size=200):
+            try:
+                self._resume_waiter(process_id, by)
+            except Exception as exc:
+                # One failed publish must not prevent the remaining branches from resuming.
+                logger.exception("Failed to resume process %s suspended by %s", process_id, by)
+                error = exc
+        if error is not None:
+            raise error
+
+    def _resume_waiter(self, process_id: int, by: str):
+        with transaction.atomic():
+            process = (
+                Process.objects.select_for_update()
+                .filter(id=process_id, suspended=True, suspended_by=by, dead=False, frozen=False)
+                .first()
+            )
+            if not process:
+                return
+            # A second pause may have arrived while other branches were being dispatched.
+            if State.objects.select_for_update().get(node_id=by).name == states.SUSPENDED:
+                return
+            parent_id = json.loads(process.pipeline_stack)[-1]
+            node_id = process.current_node_id
+            headers = {}
+            if fence.emit_enabled():
+                state = self.get_state_or_none(node_id)
+                before_start = state is not None and state.name in (states.READY, states.LOOP_READY, states.SUSPENDED)
+                token = fence.ExecuteFence(node_id, state.version if state else None, before_start=before_start)
+                headers = fence.dispatch_headers({}, token)
+            Process.objects.filter(id=process_id).update(suspended=False, suspended_by="", asleep=True)
+        self.execute(
+            process_id=process_id,
+            node_id=node_id,
+            root_pipeline_id=process.root_pipeline_id,
+            parent_pipeline_id=parent_id,
+            headers=headers,
+        )
 
     def resume(self, process_id: int):
         """
@@ -278,6 +356,27 @@ class ProcessMixin:
         """
         Process.objects.filter(id=process_id).update(frozen=True)
 
+    @contextmanager
+    def node_operation_guard(self, process_id: int, state):
+        """Recheck the same attempt before changing data, process position or history."""
+        with transaction.atomic():
+            owner = Process.objects.select_for_update().filter(
+                pk=process_id, current_node_id=state.node_id, dead=False, frozen=False, suspended=False
+            )
+            if state.name == states.FAILED:
+                owner = owner.filter(asleep=True)
+            if not owner.exists():
+                raise InvalidOperationError("process({}) no longer owns node({})".format(process_id, state.node_id))
+            # Parent nodes may fail a second time without changing version.
+            current = (
+                State.objects.select_for_update()
+                .filter(node_id=state.node_id, version=state.version, name=state.name)
+                .first()
+            )
+            if not current or current.archived_time != state.archived_time:
+                raise InvalidOperationError("node({}) is no longer at the expected attempt".format(state.node_id))
+            yield transaction.on_commit
+
     def fork(
         self,
         parent_id: str,
@@ -360,6 +459,8 @@ class ProcessMixin:
         :param children_id: 子进程 ID 列表
         :type children_id: List[str]
         """
+        if not children_id:
+            raise ValueError("cannot wait for an empty set of branches")
         Process.objects.filter(id=process_id).update(ack_num=0, need_ack=len(children_id))
 
     def set_pipeline_stack(self, process_id: int, stack: List[str]):

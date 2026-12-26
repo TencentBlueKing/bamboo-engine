@@ -2,6 +2,7 @@
 
 from pipeline.eri.runtime import BambooDjangoRuntime
 
+from bamboo_engine import api
 from bamboo_engine.builder import *  # noqa
 from bamboo_engine.engine import Engine
 
@@ -154,6 +155,16 @@ def test_parallel_execution_no_match():
     assert_all_running([pipeline["id"]])
     assert_not_executed([acts[0].id, acts[1].id, acts[2].id, acts[3].id, acts[4].id, cg.id, end.id])
     assert_exec_data_equal(node_data_dict)
+
+    # A rejected manual skip must leave the original failed gateway operable.
+    flows = pipeline["gateways"][cpg.id]["outgoing"]
+    for invalid in ([], [flows[0], flows[0]], ["unknown"]):
+        assert not api.skip_conditional_parallel_gateway(engine.runtime, cpg.id, invalid, cg.id).result
+    assert not api.skip_conditional_parallel_gateway(engine.runtime, cpg.id, flows, end.id).result
+    assert_all_failed([cpg.id])
+    assert api.skip_conditional_parallel_gateway(engine.runtime, cpg.id, flows[:2], cg.id).result
+    assert_all_finish([pipeline["id"], cpg.id, acts[0].id, acts[1].id, cg.id, end.id])
+    assert_not_executed([act.id for act in acts[2:]])
 
 
 def test_parallel_execution_no_match_with_default():

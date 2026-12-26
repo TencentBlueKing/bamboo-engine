@@ -38,12 +38,16 @@ REASON_SCHEDULE_TIMES_MISMATCH = "schedule_times_mismatch"
 class ExecuteFence:
     """期望进程仍休眠在 from_node，且 from_node 的状态版本仍为 from_version（没有状态时为 None）"""
 
-    def __init__(self, from_node: str, from_version: Optional[str]):
+    def __init__(self, from_node: str, from_version: Optional[str], before_start: bool = False):
         self.from_node = from_node
         self.from_version = from_version
+        self.before_start = before_start
 
     def to_dict(self) -> dict:
-        return {"from_node": self.from_node, "from_version": self.from_version}
+        data = {"from_node": self.from_node, "from_version": self.from_version}
+        if self.before_start:
+            data["before_start"] = True
+        return data
 
     def __eq__(self, other):
         return isinstance(other, ExecuteFence) and self.to_dict() == other.to_dict()
@@ -92,7 +96,7 @@ def read_execute_fence(headers: Optional[dict]) -> Optional[ExecuteFence]:
         return None
     if from_version is not None and not isinstance(from_version, str):
         return None
-    return ExecuteFence(from_node, from_version)
+    return ExecuteFence(from_node, from_version, before_start=raw.get("before_start") is True)
 
 
 def read_schedule_fence(headers: Optional[dict]) -> Optional[ScheduleFence]:
@@ -135,12 +139,25 @@ def claim_execute(runtime, process_id: int, token: ExecuteFence) -> Optional[str
     按令牌抢占进程：先比对 from_node 的状态版本，排除循环流程里"又回到同一节点休眠"的情况，
     再用条件更新唤醒。成功返回 None；失败返回丢弃原因，且不改动任何数据。
     """
-    state = runtime.get_state_or_none(token.from_node)
-    if not _version_matches(state, token.from_version):
-        return REASON_VERSION_MISMATCH
-    if not runtime.wake_up_if_sleeping_at(process_id, token.from_node):
-        return REASON_PROCESS_MOVED
-    return None
+    if hasattr(type(runtime), "execute_claim_guard"):
+        guard = runtime.execute_claim_guard(process_id, token.from_node)
+    else:
+        guard = nullcontext(runtime.get_state_or_none(token.from_node))
+    with guard as state:
+        if not _version_matches(state, token.from_version):
+            return REASON_VERSION_MISMATCH
+        # READY -> RUNNING preserves the version. A duplicate start must not claim an async wait.
+        if (
+            token.before_start
+            and state
+            and (
+                state.started_time is not None or state.name not in (states.READY, states.LOOP_READY, states.SUSPENDED)
+            )
+        ):
+            return REASON_VERSION_MISMATCH
+        if not runtime.wake_up_if_sleeping_at(process_id, token.from_node):
+            return REASON_PROCESS_MOVED
+        return None
 
 
 def _version_matches(state, from_version: Optional[str]) -> bool:

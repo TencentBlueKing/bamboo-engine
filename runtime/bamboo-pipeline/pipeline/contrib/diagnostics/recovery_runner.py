@@ -19,7 +19,7 @@ from django.utils import timezone
 from django.utils.module_loading import import_string
 
 from pipeline.contrib.diagnostics import conf
-from pipeline.contrib.diagnostics.case_types import REPLAYABLE_CASE_TYPES
+from pipeline.contrib.diagnostics.case_types import EXECUTE_DISPATCH_LOST, REPLAYABLE_CASE_TYPES
 from pipeline.contrib.diagnostics.metrics import emit_alert_log, record_breaker_open, record_recovery
 from pipeline.contrib.diagnostics.models import DiagnosticCase, DiagnosticRecovery
 from pipeline.contrib.diagnostics.recovery import (
@@ -170,11 +170,17 @@ def run_recovery(now=None, force=False):
     except Exception:
         logger.exception("[pipeline_diagnostics_recovery] auto replay skipped: scope setup failed")
         auto = None
-    cases = list(
-        DiagnosticCase.objects.filter(
-            status=DiagnosticCase.STATUS_OPEN, stuck_type__in=list(REPLAYABLE_CASE_TYPES)
-        ).order_by("-first_seen_at", "-id")[: conf.recovery_batch()]
-    )
+    candidates = DiagnosticCase.objects.filter(
+        status=DiagnosticCase.STATUS_OPEN, stuck_type__in=list(REPLAYABLE_CASE_TYPES)
+    ).order_by("-first_seen_at", "-id")
+    batch = conf.recovery_batch()
+    if auto is None:
+        cases = list(candidates[:batch])
+    else:
+        # Preview-only S1 cases can stay open indefinitely. Reserve the batch for actionable cases first.
+        cases = list(candidates.exclude(stuck_type=EXECUTE_DISPATCH_LOST)[:batch])
+        if len(cases) < batch:
+            cases.extend(candidates.filter(stuck_type=EXECUTE_DISPATCH_LOST)[: batch - len(cases)])
     for case in cases:
         try:
             plan = plan_replay(case, trigger=DiagnosticRecovery.TRIGGER_AUTO, now=now)
