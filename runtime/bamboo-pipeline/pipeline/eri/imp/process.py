@@ -20,10 +20,10 @@ from django.conf import settings
 from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
-from pipeline.eri.models import Process, State
+from pipeline.eri.models import Process, Schedule, State
 
 from bamboo_engine import fence, metrics, states
-from bamboo_engine.eri import DispatchProcess, ProcessInfo, SuspendedProcessInfo
+from bamboo_engine.eri import DispatchProcess, ProcessInfo, ScheduleType, SuspendedProcessInfo
 from bamboo_engine.exceptions import InvalidOperationError
 
 logger = logging.getLogger(__name__)
@@ -118,6 +118,51 @@ class ProcessMixin:
                 )
             self.suspend(process_id, by)
             return True
+
+    @transaction.atomic
+    def resume_started_appointment(self, state):
+        """旧版本允许暂停已启动节点。仅恢复原回调等待，绝不重发 execute。"""
+        error = InvalidOperationError("cannot verify pending callback for node({})".format(state.node_id))
+        try:
+            process = Process.objects.select_for_update().get(current_node_id=state.node_id, asleep=True)
+        except (Process.DoesNotExist, Process.MultipleObjectsReturned):
+            raise error
+        if process.dead or process.frozen or process.suspended or process.root_pipeline_id != state.root_id:
+            raise error
+        stack = json.loads(process.pipeline_stack)
+        if not stack or stack[0] != state.root_id or stack[-1] != state.parent_id:
+            raise error
+        running = State.objects.select_for_update().filter(node_id__in=stack, name=states.RUNNING)
+        if set(running.values_list("node_id", flat=True)) != set(stack):
+            raise error
+        if (
+            not State.objects.select_for_update()
+            .filter(
+                node_id=state.node_id,
+                name=states.SUSPENDED,
+                version=state.version,
+                started_time=state.started_time,
+                root_id=state.root_id,
+                parent_id=state.parent_id,
+            )
+            .exists()
+        ):
+            raise error
+        if (
+            not Schedule.objects.select_for_update()
+            .filter(
+                node_id=state.node_id,
+                version=state.version,
+                process_id=process.pk,
+                type__in=(ScheduleType.CALLBACK.value, ScheduleType.MULTIPLE_CALLBACK.value),
+                finished=False,
+                expired=False,
+                scheduling=False,
+            )
+            .exists()
+        ):
+            raise error
+        self.set_state(node_id=state.node_id, to_state=states.RUNNING, expected_state=state)
 
     def resume_suspended(self, state, to_state: str):
         """Read registrations after the transition commits, even inside a caller transaction."""

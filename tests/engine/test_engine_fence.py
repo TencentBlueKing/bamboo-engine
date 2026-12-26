@@ -653,6 +653,40 @@ def test_appointment_resume_only_accepts_an_unstarted_node(node):
     runtime.resume_suspended.assert_called_once_with(paused, states.READY)
 
 
+def test_started_appointment_requires_callback_recovery_support(node):
+    runtime = MagicMock(supports_pause_guard=True)
+    runtime.get_node.return_value = node
+    paused = make_state(node.id, "v1", states.SUSPENDED)
+    paused.started_time = 1
+    runtime.get_state_or_none.return_value = paused
+    engine = Engine(runtime)
+    with pytest.raises(InvalidOperationError, match="already started"):
+        engine.resume_node_appoint(node.id)
+    with mock.patch.object(type(runtime), "resume_started_appointment", create=True) as resume:
+        engine.resume_node_appoint(node.id)
+        resume.assert_called_once_with(paused)
+    runtime.resume_suspended.assert_not_called()
+    runtime.execute.assert_not_called()
+
+
+def test_paused_callback_refuses_new_data_and_keeps_original_schedule(pi, node):
+    schedule = make_schedule(schedule_type=ScheduleType.CALLBACK)
+    runtime = schedule_runtime(pi, node, schedule)
+    runtime.supports_pause_guard = True
+    runtime.get_state.return_value.name = states.SUSPENDED
+    runtime.get_state.return_value.started_time = 1
+    runtime.get_schedule_with_node_and_version.return_value = schedule
+    with pytest.raises(InvalidOperationError, match="resume before callback"):
+        Engine(runtime).callback(node.id, schedule.version, {})
+    runtime.set_callback_data.assert_not_called()
+    handler = run_schedule(runtime, pi, {}, POLL_AGAIN)
+    handler.schedule.assert_not_called()
+    runtime.expire_schedule.assert_not_called()
+    runtime.get_state.return_value.name = states.FAILED
+    run_schedule(runtime, pi, {}, POLL_AGAIN)
+    runtime.expire_schedule.assert_called_once_with(schedule.id)
+
+
 def test_appointment_cancelled_during_registration_starts_once(pi, node):
     runtime = loop_runtime(pi, node)
     runtime.supports_pause_guard = True

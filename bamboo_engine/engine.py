@@ -306,6 +306,12 @@ class Engine:
                 node=node,
             )
 
+    @staticmethod
+    def can_resume_started_appointment(runtime):
+        return getattr(runtime, "supports_pause_guard", False) is True and hasattr(
+            type(runtime), "resume_started_appointment"
+        )
+
     def resume_node_appoint(self, node_id: str):
         """
         继续由于节点暂停被阻塞的流程的执行
@@ -320,11 +326,17 @@ class Engine:
 
         if self._guard_pause:
             state = self.runtime.get_state_or_none(node_id)
-            if not state or state.name != states.SUSPENDED or state.started_time is not None:
+            if not state or state.name != states.SUSPENDED:
                 raise InvalidOperationError("node({}) has no pending pause appointment".format(node_id))
+            if state.started_time is not None and (
+                node.type != NodeType.ServiceActivity or not self.can_resume_started_appointment(self.runtime)
+            ):
+                raise InvalidOperationError("cannot restart an already started node({})".format(node_id))
 
         self.runtime.pre_resume_node(node_id)
-        if self._guard_pause:
+        if self._guard_pause and state.started_time is not None:
+            self.runtime.resume_started_appointment(state)
+        elif self._guard_pause:
             self.runtime.resume_suspended(state, states.READY)
         else:
             self.runtime.set_state(node_id=node_id, to_state=states.READY)
@@ -757,6 +769,14 @@ class Engine:
 
             on_commit(post_failure)
 
+    def _is_paused_callback(self, state, schedule):
+        return (
+            self._guard_pause
+            and state.name == states.SUSPENDED
+            and state.started_time is not None
+            and schedule.type in (ScheduleType.CALLBACK, ScheduleType.MULTIPLE_CALLBACK)
+        )
+
     def callback(self, node_id: str, version: str, data: dict):
         """
         回调某个节点
@@ -791,6 +811,9 @@ class Engine:
 
         if schedule.expired:
             raise InvalidOperationError("schedule is already expired")
+
+        if self._is_paused_callback(state, schedule):
+            raise InvalidOperationError("node({}) is suspended, resume before callback".format(node_id))
 
         data_id: int = self.runtime.set_callback_data(node_id, state.version, data)
         callback_data: CallbackData = self.runtime.get_callback_data(data_id)
@@ -1497,7 +1520,9 @@ class Engine:
                     schedule.version,
                     state.name,
                 )
-                self.runtime.expire_schedule(schedule_id)
+                # 旧版预约暂停期间到达的消息不能使原回调失效。
+                if not self._is_paused_callback(state, schedule):
+                    self.runtime.expire_schedule(schedule_id)
                 return
 
             # try to get lock

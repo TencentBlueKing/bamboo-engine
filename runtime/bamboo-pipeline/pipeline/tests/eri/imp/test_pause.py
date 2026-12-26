@@ -20,7 +20,7 @@ from django.test import TransactionTestCase, skipUnlessDBFeature
 
 from bamboo_engine import fence, states
 from bamboo_engine.engine import Engine
-from bamboo_engine.eri import NodeType
+from bamboo_engine.eri import NodeType, ScheduleType
 from bamboo_engine.exceptions import InvalidOperationError, StaleExecutionError
 from bamboo_engine.interrupt import ScheduleInterrupter, ScheduleInterruptPoint, ScheduleKeyPoint
 from pipeline.eri.models import Process, Schedule, State
@@ -215,6 +215,69 @@ class PauseTestCase(TransactionTestCase):
             with self.assertRaises(InvalidOperationError):
                 self.engine.resume_node_appoint("node")
         self.assertEqual(self.runtime.get_state("node").name, states.SUSPENDED)
+        self.runtime.execute.assert_not_called()
+
+    def prepare_legacy_callback(self, kind=ScheduleType.CALLBACK):
+        self.engine.resume_pipeline("root")
+        Process.objects.filter(pk=self.process.pk).update(asleep=True)
+        version = self.runtime.set_state(
+            "node", states.RUNNING, root_id="root", parent_id="root", set_started_time=True
+        )
+        self.runtime.set_state("node", states.SUSPENDED)
+        self.runtime.get_node = Mock(return_value=Mock(type=NodeType.ServiceActivity))
+        return Schedule.objects.create(node_id="node", version=version, type=kind.value, process_id=self.process.pk)
+
+    def test_legacy_appointment_keeps_original_callback(self):
+        schedule = self.prepare_legacy_callback()
+        before = self.runtime.get_state("node")
+        self.engine.resume_node_appoint("node")
+        current = self.runtime.get_state("node")
+        self.assertEqual(current.name, states.RUNNING)
+        self.assertEqual(current.started_time, before.started_time)
+        self.assertEqual(current.version, before.version)
+        self.runtime.schedule = Mock()
+        self.engine.hook_dispatch = Mock()
+        self.engine.callback("node", before.version, {"result": True})
+        self.assertEqual(self.runtime.schedule.call_args.args[:3], (self.process.pk, "node", schedule.pk))
+        self.runtime.execute.assert_not_called()
+
+    @skipUnlessDBFeature("has_select_for_update")
+    def test_concurrent_legacy_resume_only_succeeds_once(self):
+        self.prepare_legacy_callback(ScheduleType.MULTIPLE_CALLBACK)
+
+        def resume():
+            try:
+                self.engine.resume_node_appoint("node")
+                return True
+            except InvalidOperationError:
+                return False
+
+        self.assertCountEqual(race(resume, resume), [True, False])
+        self.assertEqual(self.runtime.get_state("node").name, states.RUNNING)
+        self.runtime.execute.assert_not_called()
+
+    def test_legacy_resume_rejects_unverified_callback(self):
+        schedule = self.prepare_legacy_callback()
+        for obj, changes in [
+            (schedule, {"finished": True}),
+            (schedule, {"expired": True}),
+            (schedule, {"scheduling": True}),
+            (schedule, {"process_id": -1}),
+            (schedule, {"version": "old"}),
+            (schedule, {"type": ScheduleType.POLL.value}),
+            (self.process, {"dead": True}),
+            (self.process, {"frozen": True}),
+            (self.process, {"suspended": True}),
+            (self.process, {"pipeline_stack": '["root", "other"]'}),
+            (self.process, {"asleep": False}),
+            (State.objects.get(node_id="root"), {"name": states.REVOKED}),
+        ]:
+            with self.subTest(changes=changes), transaction.atomic():
+                type(obj).objects.filter(pk=obj.pk).update(**changes)
+                with self.assertRaises(InvalidOperationError):
+                    self.engine.resume_node_appoint("node")
+                self.assertEqual(self.runtime.get_state("node").name, states.SUSPENDED)
+                transaction.set_rollback(True)
         self.runtime.execute.assert_not_called()
 
     def test_cannot_appoint_legacy_ready_state_that_cannot_resume(self):
