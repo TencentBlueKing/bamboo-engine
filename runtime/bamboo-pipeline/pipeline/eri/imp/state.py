@@ -19,8 +19,11 @@ from pipeline.eri.signals import post_set_state
 
 from bamboo_engine import metrics, states
 from bamboo_engine.eri import State
-from bamboo_engine.exceptions import StateVersionNotMatchError
+from bamboo_engine.exceptions import InvalidOperationError, StaleExecutionError
 from bamboo_engine.utils.string import unique_id
+
+
+_UNGUARDED = object()
 
 
 class StateMixin:
@@ -219,7 +222,8 @@ class StateMixin:
         set_archive_time: bool = False,
         ignore_boring_set: bool = False,
         send_post_set_state_signal: bool = True,
-    ) -> str:
+        expected_state=_UNGUARDED,
+    ) -> Optional[str]:
         """
         设置节点的状态，如果节点存在，进行状态转换时需要满足状态转换状态机
 
@@ -260,16 +264,21 @@ class StateMixin:
         :param set_archive_time: 是否设置归档时间
         :type set_archive_time: bool, optional
         :param ignore_boring_set: 当 version 与 to_state 与当前实际状态一致时，是否忽略本次设置
+        :param expected_state: 暂停、继续和启动时已读取的状态快照，显式传 None 表示预期尚无状态。
+            启动与预约冲突时返回 None，让执行者重新检查暂停原因。
         :param send_post_set_state_signal: 节点状态改变时，是否发送post_set_state信号
         :type send_post_set_state_signal: bool, optional
         :return: 该节点最新版本
         :rtype: str
         """
-        state = self.get_state_or_none(node_id)
+        # The caller may have checked a state before running hooks. Compare both
+        # name and version at write time. None means the node did not exist yet.
+        guarded = expected_state is not _UNGUARDED
+        state = expected_state if guarded else self.get_state_or_none(node_id)
         ret_version = ""
 
         if state and version and state.version != version:
-            raise StateVersionNotMatchError("state version({}) not match {}".format(state.version, version))
+            raise StaleExecutionError("state version({}) not match {}".format(state.version, version))
 
         # 只有在当前状态和版本一致的情况下允许实现幂等
         if ignore_boring_set and state and version and state.version == version and state.name == to_state:
@@ -329,17 +338,37 @@ class StateMixin:
                 )
 
             filters = {"node_id": node_id}
-            if version:
+            if guarded:
+                filters.update(name=state.name, version=state.version)
+            elif version:
                 filters["version"] = version
 
             rows = DBState.objects.filter(**filters).update(name=to_state, **fields)
 
-            if rows != 1:
-                raise StateVersionNotMatchError("state with version({}) not exist".format(version))
+            changed = rows == 1
             ret_version = fields.get("version", state.version)
+        elif guarded:
+            state, changed = DBState.objects.get_or_create(node_id=node_id, defaults={"name": to_state, **fields})
+            ret_version = fields["version"]
         else:
             state = DBState.objects.create(node_id=node_id, name=to_state, **fields)
+            changed = True
             ret_version = fields["version"]
+
+        if not changed:
+            if guarded and set_started_time:
+                # A competing execution must not cause a second entry into a finished node.
+                current = self.get_state_or_none(node_id)
+                if current and current.name in (states.SUSPENDED, states.READY):
+                    if (expected_state and current.version == expected_state.version) or (
+                        expected_state is None and current.retry == 0 and current.started_time is None
+                    ):
+                        return None
+                raise StaleExecutionError("node({}) has already advanced".format(node_id))
+            if guarded:
+                raise InvalidOperationError("state changed while pausing or resuming node({})".format(node_id))
+            raise StaleExecutionError("state with version({}) not exist".format(version))
+
         if send_post_set_state_signal:
             post_set_state.send(
                 sender=DBState,

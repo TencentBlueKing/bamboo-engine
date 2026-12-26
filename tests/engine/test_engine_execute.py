@@ -178,6 +178,46 @@ def test_execute__root_pipeline_revoked(node_id, pi, interrupter):
     assert interrupter.check_point.name == ExecuteKeyPoint.START_PUSH_NODE
 
 
+def test_resume_before_registration_rechecks_nested_pauses(node_id, pi, interrupter):
+    pi.pipeline_stack = ["root", "sub"]
+    runtime = MagicMock(supports_pause_guard=True)
+    runtime.get_process_info.return_value = pi
+    runtime.batch_get_state_name.side_effect = [
+        {"root": states.SUSPENDED, "sub": states.SUSPENDED},
+        {"root": states.RUNNING, "sub": states.SUSPENDED},
+    ]
+    runtime.suspend_if_paused.side_effect = [False, True]
+
+    Engine(runtime).execute(pi.process_id, node_id, "root", "sub", interrupter, {})
+
+    assert runtime.suspend_if_paused.call_args_list == [
+        call(pi.process_id, node_id, "root"),
+        call(pi.process_id, node_id, "sub"),
+    ]
+    runtime.get_node.assert_not_called()
+    runtime.wake_up.assert_called_once()
+
+
+@pytest.mark.parametrize("recovering", [False, True])
+def test_appointment_wins_first_start(node_id, pi, node, state, interrupter, recovering):
+    runtime = MagicMock(supports_pause_guard=True)
+    runtime.get_process_info.return_value = pi
+    runtime.batch_get_state_name.return_value = {"root": states.RUNNING}
+    runtime.get_node.return_value = node
+    state.name = states.SUSPENDED
+    runtime.get_state_or_none.side_effect = [None, state]
+    runtime.set_state.return_value = None
+    if recovering:
+        interrupter.recover_point = ExecuteInterruptPoint(name=ExecuteKeyPoint.ENTRY)
+
+    Engine(runtime).execute(pi.process_id, node_id, "root", "root", interrupter, {})
+
+    runtime.set_state.assert_called_once()
+    assert runtime.set_state.call_args.kwargs["expected_state"] is None
+    runtime.suspend_if_paused.assert_called_once_with(pi.process_id, node_id, node_id)
+    runtime.get_service.assert_not_called()
+
+
 def test_execute__root_pipeline_suspended(node_id, pi, interrupter):
     runtime = MagicMock()
     runtime.get_process_info = MagicMock(return_value=pi)

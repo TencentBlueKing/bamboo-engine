@@ -13,12 +13,13 @@ from django.utils import timezone
 from bamboo_engine.config import Settings
 
 from pipeline.contrib.diagnostics import metrics
-from pipeline.contrib.diagnostics.case_types import EXECUTE_DISPATCH_LOST, POLL_DISPATCH_LOST
+from pipeline.contrib.diagnostics.case_types import CHILD_START_LOST, EXECUTE_DISPATCH_LOST, POLL_DISPATCH_LOST
 from pipeline.contrib.diagnostics.management.commands.diagnostics_recovery_report import Command
 from pipeline.contrib.diagnostics.models import DiagnosticCase, DiagnosticRecovery
 from pipeline.contrib.diagnostics.recovery import (
     BLOCKER_EMIT_OFF,
     BLOCKER_ENFORCE_OFF,
+    BLOCKER_S1_COMPLETION,
     BLOCKER_SKIP_ORIGIN,
     apply_plan,
     plan_replay,
@@ -31,6 +32,7 @@ from pipeline.contrib.diagnostics.tests.test_recovery import (
     open_callback_case,
     open_case,
     recovery_count,
+    s6_shape,
 )
 from pipeline.eri.models import Process, Schedule, State
 
@@ -54,7 +56,7 @@ class RunRecoveryTest(DiagnosticsTestCase):
 
     @override_settings(PIPELINE_DIAGNOSTICS_RECOVERY_ENABLED=True)
     def test_previews_each_fingerprint_once_without_dispatch(self):
-        case = open_case(s1_shape())
+        case = open_case(s6_shape())
         first = run_recovery()
         second = run_recovery()
         self.assertEqual((first.cases, first.outcomes), (1, {"previewed": 1}))
@@ -64,18 +66,18 @@ class RunRecoveryTest(DiagnosticsTestCase):
             (recovery.case_id, recovery.trigger, recovery.mode, recovery.status),
             (case.id, "auto", "preview", "previewed"),
         )
-        self.assertEqual(recovery.message["node_id"], "a-next")
+        self.assertEqual(recovery.message["node_id"], "a")
         self.runtime.execute.assert_not_called()
 
     def test_blocked_preview_keeps_blockers(self):
-        open_case(s1_shape())
+        open_case(s6_shape())
         with mock.patch.object(Settings, "FENCE_ENFORCE", False):
             run_recovery(force=True)
         recovery = DiagnosticRecovery.objects.get()
         self.assertEqual((recovery.status, recovery.detail), ("blocked", {"blockers": [BLOCKER_ENFORCE_OFF]}))
 
     def test_shape_gone_is_counted_not_recorded(self):
-        process = s1_shape()
+        process = s6_shape()
         open_case(process)
         Process.objects.filter(id=process.id).update(current_node_id="a-next", asleep=False)
         self.assertEqual(run_recovery(force=True).outcomes, {"shape_gone": 1})
@@ -90,7 +92,7 @@ class RunRecoveryTest(DiagnosticsTestCase):
         self.assertEqual([item.rsplit(":", 1)[1] for item in fingerprints], ["3", "4"])
 
     def test_settles_before_previewing(self):
-        process = s1_shape()
+        process = s6_shape()
         case = open_case(process)
         apply_plan(plan_replay(case), DiagnosticRecovery.TRIGGER_MANUAL, "admin")
         DiagnosticRecovery.objects.update(created_at=ago(200))
@@ -195,17 +197,37 @@ def breaker_count():
 @override_settings(
     PIPELINE_DIAGNOSTICS_RECOVERY_ENABLED=True,
     PIPELINE_DIAGNOSTICS_RECOVERY_MODE="apply",
-    PIPELINE_DIAGNOSTICS_AUTO_REPLAY_TYPES="execute_dispatch_lost,callback_dispatch_lost",
+    PIPELINE_DIAGNOSTICS_AUTO_REPLAY_TYPES="execute_dispatch_lost,child_start_lost,callback_dispatch_lost",
     PIPELINE_DIAGNOSTICS_RECOVERY_SCOPE_RESOLVER=SCOPE + "allow_root",
 )
 class AutoReplayTest(RecoveryTestCase):
-    def test_dispatches_case_in_scope_once(self):
+    def test_s1_only_previews_without_consuming_dispatch_budget(self):
+        open_case(s6_shape(node="b"))
         case = open_case(s1_shape())
+        with override_settings(PIPELINE_DIAGNOSTICS_RECOVERY_MAX_PER_ROUND=1):
+            self.assertEqual(run_recovery().outcomes, {"blocked": 1, "auto_dispatched": 1})
+            self.assertEqual(run_recovery().outcomes, {"seen": 1, "auto_waiting": 1})
+        recovery = DiagnosticRecovery.objects.get(case=case)
+        self.assertEqual((recovery.mode, recovery.status), ("preview", "blocked"))
+        self.assertIn(BLOCKER_S1_COMPLETION, recovery.detail["blockers"])
+        self.assertEqual(recovery.message["node_id"], "a-next")
+        self.runtime.execute.assert_called_once()
+        self.assertEqual(self.runtime.execute.call_args[1]["node_id"], "b")
+
+    def test_preview_only_s1_backlog_does_not_hide_older_child(self):
+        open_case(s6_shape(node="b"))
+        open_case(s1_shape())
+        with mock.patch("pipeline.contrib.diagnostics.conf.recovery_batch", return_value=1):
+            self.assertEqual(run_recovery().outcomes, {"auto_dispatched": 1})
+        self.assertEqual(self.runtime.execute.call_args.kwargs["node_id"], "b")
+
+    def test_dispatches_case_in_scope_once(self):
+        case = open_case(s6_shape())
         self.assertEqual(run_recovery().outcomes, {"auto_dispatched": 1})
         self.assertEqual(run_recovery().outcomes, {"auto_waiting": 1})
         self.runtime.execute.assert_called_once()
         kwargs = self.runtime.execute.call_args[1]
-        self.assertEqual((kwargs["node_id"], kwargs["headers"]["fence"]["from_node"]), ("a-next", "a"))
+        self.assertEqual((kwargs["node_id"], kwargs["headers"]["fence"]["from_node"]), ("a", "a"))
         recovery = DiagnosticRecovery.objects.get()
         self.assertEqual(
             (recovery.case_id, recovery.trigger, recovery.mode, recovery.status),
@@ -213,13 +235,13 @@ class AutoReplayTest(RecoveryTestCase):
         )
 
     def test_waits_for_manual_replay_in_flight(self):
-        case = open_case(s1_shape())
+        case = open_case(s6_shape())
         apply_plan(plan_replay(case), DiagnosticRecovery.TRIGGER_MANUAL, "admin")
         self.assertEqual(run_recovery().outcomes, {"auto_waiting": 1})
         self.runtime.execute.assert_called_once()
 
     def test_preview_mode_only_previews(self):
-        open_case(s1_shape())
+        open_case(s6_shape())
         with override_settings(PIPELINE_DIAGNOSTICS_RECOVERY_MODE="preview"):
             self.assertEqual(run_recovery().outcomes, {"previewed": 1})
         self.runtime.execute.assert_not_called()
@@ -230,7 +252,7 @@ class AutoReplayTest(RecoveryTestCase):
         self.runtime.schedule.assert_not_called()
 
     def test_out_of_scope_or_unresolvable_only_previews(self):
-        open_case(s1_shape())
+        open_case(s6_shape())
         for path in (SCOPE + "deny_root", SCOPE + "broken_scope", "", "no_such_module.resolver"):
             DiagnosticRecovery.objects.all().delete()
             with override_settings(PIPELINE_DIAGNOSTICS_RECOVERY_SCOPE_RESOLVER=path):
@@ -238,22 +260,22 @@ class AutoReplayTest(RecoveryTestCase):
         self.runtime.execute.assert_not_called()
 
     def test_scope_setup_error_only_previews(self):
-        open_case(s1_shape())
+        open_case(s6_shape())
         with mock.patch("pipeline.contrib.diagnostics.recovery_runner.import_string", side_effect=RuntimeError("boom")):
             self.assertEqual(run_recovery().outcomes, {"previewed": 1})
         self.runtime.execute.assert_not_called()
 
     def test_emit_off_blocks_execute_replay(self):
-        open_case(s1_shape())
+        open_case(s6_shape())
         with mock.patch.object(Settings, "FENCE_EMIT_ENABLED", False):
             self.assertEqual(run_recovery().outcomes, {"blocked": 1})
         recovery = DiagnosticRecovery.objects.get()
         self.assertEqual((recovery.mode, recovery.detail), ("preview", {"blockers": [BLOCKER_EMIT_OFF]}))
         self.runtime.execute.assert_not_called()
 
-    def test_skipped_node_is_blocked_not_replayed(self):
-        open_case(s1_shape())
-        State.objects.filter(node_id="a").update(skip=True)
+    def test_skipped_gateway_is_blocked_not_replayed(self):
+        open_case(s6_shape())
+        State.objects.filter(node_id="pg-a").update(skip=True)
         self.assertEqual(run_recovery().outcomes, {"blocked": 1})
         recovery = DiagnosticRecovery.objects.get()
         self.assertEqual(
@@ -275,8 +297,8 @@ class AutoReplayTest(RecoveryTestCase):
         )
 
     def test_retries_each_settle_window_then_requires_manual(self):
-        case = open_case(s1_shape())
-        before = recovery_count(EXECUTE_DISPATCH_LOST, "auto", "manual_required")
+        case = open_case(s6_shape())
+        before = recovery_count(CHILD_START_LOST, "auto", "manual_required")
         rounds = []
         with mock.patch("pipeline.contrib.diagnostics.recovery_runner.emit_alert_log") as alert:
             for _ in range(5):
@@ -299,10 +321,10 @@ class AutoReplayTest(RecoveryTestCase):
         self.assertEqual(args, ("recovery_manual_required", ROOT, "a"))
         self.assertEqual((kwargs["payload"]["case_id"], kwargs["payload"]["attempts"]), (case.id, 3))
         alert.assert_called_once()
-        self.assertEqual(recovery_count(EXECUTE_DISPATCH_LOST, "auto", "manual_required") - before, 1)
+        self.assertEqual(recovery_count(CHILD_START_LOST, "auto", "manual_required") - before, 1)
 
     def test_failed_dispatch_waits_a_settle_window(self):
-        open_case(s1_shape())
+        open_case(s6_shape())
         self.runtime.execute.side_effect = Exception("mq down")
         self.assertEqual(run_recovery().outcomes, {"auto_failed": 1})
         self.assertEqual(run_recovery().outcomes, {"auto_waiting": 1})
@@ -312,7 +334,7 @@ class AutoReplayTest(RecoveryTestCase):
         self.assertEqual(self.runtime.execute.call_count, 2)
 
     def test_third_failed_dispatch_requires_manual_next_round(self):
-        open_case(s1_shape())
+        open_case(s6_shape())
         self.runtime.execute.side_effect = Exception("mq down")
         rounds = [run_recovery().outcomes]
         for _ in range(2):
@@ -331,7 +353,7 @@ class AutoReplayTest(RecoveryTestCase):
         self.assertEqual(self.runtime.execute.call_count, 3)
 
     def test_manual_replays_do_not_count_as_attempts(self):
-        case = open_case(s1_shape())
+        case = open_case(s6_shape())
         for _ in range(3):
             apply_plan(plan_replay(case), DiagnosticRecovery.TRIGGER_MANUAL, "admin")
             DiagnosticRecovery.objects.update(created_at=ago(200))
@@ -339,16 +361,16 @@ class AutoReplayTest(RecoveryTestCase):
         self.assertEqual(self.runtime.execute.call_count, 4)
 
     def test_round_cap_defers_the_rest(self):
-        open_case(s1_shape(node="a"))
-        open_case(s1_shape(node="b"))
+        open_case(s6_shape(node="a"))
+        open_case(s6_shape(node="b"))
         with override_settings(PIPELINE_DIAGNOSTICS_RECOVERY_MAX_PER_ROUND=1):
             self.assertEqual(run_recovery().outcomes, {"auto_dispatched": 1, "auto_deferred": 1})
             self.assertEqual(run_recovery().outcomes, {"auto_waiting": 1, "auto_dispatched": 1})
         self.assertEqual(self.runtime.execute.call_count, 2)
 
     def test_breaker_only_previews_and_alerts(self):
-        open_case(s1_shape(node="a"))
-        open_case(s1_shape(node="b"))
+        open_case(s6_shape(node="a"))
+        open_case(s6_shape(node="b"))
         before = breaker_count()
         with override_settings(PIPELINE_DIAGNOSTICS_RECOVERY_BREAKER_THRESHOLD=1), mock.patch(
             "pipeline.contrib.diagnostics.recovery_runner.emit_alert_log"
@@ -361,8 +383,8 @@ class AutoReplayTest(RecoveryTestCase):
         )
 
     def test_breaker_counts_only_recent_cases(self):
-        open_case(s1_shape(node="a"))
-        open_case(s1_shape(node="b"))
+        open_case(s6_shape(node="a"))
+        open_case(s6_shape(node="b"))
         DiagnosticCase.objects.update(created_at=ago(600))
         with override_settings(PIPELINE_DIAGNOSTICS_RECOVERY_BREAKER_THRESHOLD=1):
             self.assertEqual(run_recovery().outcomes, {"auto_dispatched": 2})

@@ -159,6 +159,7 @@ def detect_execute_dispatch_lost(process, ctx):
         return None
     targets = list((detail.get("targets") or {}).values())
     next_node_id = targets[0] if len(targets) == 1 else ""
+    schedule = ctx.schedules.get((node_id, state.version))
     return _hit(
         EXECUTE_DISPATCH_LOST,
         "S1",
@@ -167,8 +168,13 @@ def detect_execute_dispatch_lost(process, ctx):
         node_id,
         state.version,
         derived_message="execute(process_id={}, node_id={})".format(process.id, next_node_id),
-        message="节点已完成，但后继节点的执行消息没有被消费",
-        extra_evidence={"archived_time": state.archived_time.isoformat()},
+        message="进程仍停在已完成节点，无法确认本轮输出、结束处理和实际后继，仅供诊断",
+        extra_evidence={
+            "archived_time": state.archived_time.isoformat(),
+            "schedule_id": schedule.id if schedule else None,
+            "schedule_process_id": schedule.process_id if schedule else None,
+            "scheduling": bool(schedule and schedule.scheduling),
+        },
         related_extra={"next_node_ids": targets},
     )
 

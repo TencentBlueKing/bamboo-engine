@@ -75,6 +75,7 @@ class BambooDjangoRuntime(
     EngineRuntimeInterface,
 ):
     ERI_SUPPORT_VERSION = 8
+    supports_pause_guard = True
 
     def __init__(self):
         try:

@@ -16,7 +16,7 @@ specific language governing permissions and limitations under the License.
 import logging
 import random
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 from typing import Any, Dict, Optional
 
@@ -119,6 +119,7 @@ class Engine:
     def __init__(self, runtime: EngineRuntimeInterface):
         self.runtime = runtime
         self._hostname = get_hostname()
+        self._guard_pause = getattr(runtime, "supports_pause_guard", False) is True
         if Settings.SYNC_ADVANCE_CHECKPOINT_ENABLED and not all(
             callable(getattr(runtime, method, None))
             for method in ("prepare_sync_advance", "claim_sync_advance", "wake_sync_recovery")
@@ -208,12 +209,17 @@ class Engine:
         :param pipeline_id: 流程 ID
         :type pipeline_id: str
         """
-        if not self.runtime.has_state(pipeline_id):
+        guard = {}
+        if self._guard_pause:
+            guard["expected_state"] = self.runtime.get_state_or_none(pipeline_id)
+            exists = guard["expected_state"] is not None
+        else:
+            exists = self.runtime.has_state(pipeline_id)
+        if not exists:
             raise NotFoundError("node({}) does not exist".format(pipeline_id))
 
         self.runtime.pre_pause_pipeline(pipeline_id)
-
-        self.runtime.set_state(node_id=pipeline_id, to_state=states.SUSPENDED)
+        self.runtime.set_state(node_id=pipeline_id, to_state=states.SUSPENDED, **guard)
 
         self.runtime.post_pause_pipeline(pipeline_id)
 
@@ -245,22 +251,12 @@ class Engine:
         if state.name != states.SUSPENDED:
             raise InvalidOperationError("pipeline({}) state is: {}".format(pipeline_id, state.name))
 
-        info_list = self.runtime.get_suspended_process_info(pipeline_id)
-
         self.runtime.pre_resume_pipeline(pipeline_id)
-
-        self.runtime.set_state(node_id=pipeline_id, to_state=states.RUNNING)
-
-        if info_list:
-            self.runtime.batch_resume(process_id_list=[i.process_id for i in info_list])
-            for info in info_list:
-                self.runtime.execute(
-                    process_id=info.process_id,
-                    node_id=info.current_node,
-                    root_pipeline_id=info.root_pipeline_id,
-                    parent_pipeline_id=info.top_pipeline_id,
-                )
-
+        if self._guard_pause:
+            self.runtime.resume_suspended(state, states.RUNNING)
+        else:
+            self.runtime.set_state(node_id=pipeline_id, to_state=states.RUNNING)
+            self._resume_processes(pipeline_id, batch=True)
         self.runtime.post_resume_pipeline(pipeline_id)
 
     def pause_node_appoint(self, node_id: str):
@@ -277,7 +273,7 @@ class Engine:
 
         state = self.runtime.get_state_or_none(node_id)
         # 预约只在节点启动前生效。LOOP_READY 继续为 READY 会从第一轮重新执行。
-        if state and state.name != states.READY:
+        if state and (state.name != states.READY or (self._guard_pause and state.started_time is not None)):
             raise InvalidOperationError("can not appoint pause for node({}) in state {}".format(node_id, state.name))
 
         process_id = self.runtime.get_process_id_with_current_node_id(node_id)
@@ -295,7 +291,10 @@ class Engine:
                 node=node,
             )
 
-        self.runtime.set_state(node_id=node_id, to_state=states.SUSPENDED)
+        if self._guard_pause:
+            self.runtime.set_state(node_id=node_id, to_state=states.SUSPENDED, expected_state=state)
+        else:
+            self.runtime.set_state(node_id=node_id, to_state=states.SUSPENDED)
 
         self.runtime.post_pause_node(node_id)
         if process_info:
@@ -306,6 +305,12 @@ class Engine:
                 hook=HookType.POST_PAUSE_NODE,
                 node=node,
             )
+
+    @staticmethod
+    def can_resume_started_appointment(runtime):
+        return getattr(runtime, "supports_pause_guard", False) is True and hasattr(
+            type(runtime), "resume_started_appointment"
+        )
 
     def resume_node_appoint(self, node_id: str):
         """
@@ -319,15 +324,33 @@ class Engine:
         if node.type in (NodeType.SubProcess, NodeType.SubCanvas):
             raise InvalidOperationError("can not use pause_node_appoint api for {}".format(node.type))
 
+        if self._guard_pause:
+            state = self.runtime.get_state_or_none(node_id)
+            if not state or state.name != states.SUSPENDED:
+                raise InvalidOperationError("node({}) has no pending pause appointment".format(node_id))
+            if state.started_time is not None and (
+                node.type != NodeType.ServiceActivity or not self.can_resume_started_appointment(self.runtime)
+            ):
+                raise InvalidOperationError("cannot restart an already started node({})".format(node_id))
+
         self.runtime.pre_resume_node(node_id)
+        if self._guard_pause and state.started_time is not None:
+            self.runtime.resume_started_appointment(state)
+        elif self._guard_pause:
+            self.runtime.resume_suspended(state, states.READY)
+        else:
+            self.runtime.set_state(node_id=node_id, to_state=states.READY)
+            self._resume_processes(node_id, batch=False)
+        self.runtime.post_resume_node(node_id)
 
-        info_list = self.runtime.get_suspended_process_info(node_id)
-
-        self.runtime.set_state(node_id=node_id, to_state=states.READY)
-
-        # found process suspended by node suspend
+    def _resume_processes(self, suspended_by, batch):
+        # Compatibility path for runtimes without conditional pause registration.
+        info_list = self.runtime.get_suspended_process_info(suspended_by)
+        if batch and info_list:
+            self.runtime.batch_resume(process_id_list=[i.process_id for i in info_list])
         for info in info_list:
-            self.runtime.resume(process_id=info.process_id)
+            if not batch:
+                self.runtime.resume(process_id=info.process_id)
             self.runtime.execute(
                 process_id=info.process_id,
                 node_id=info.current_node,
@@ -335,7 +358,28 @@ class Engine:
                 parent_pipeline_id=info.top_pipeline_id,
             )
 
-        self.runtime.post_resume_node(node_id)
+    def _suspend_if_paused(self, process_id, node_id, by):
+        if self._guard_pause:
+            return self.runtime.suspend_if_paused(process_id, node_id, by)
+        self.runtime.suspend(process_id, by)
+        return True
+
+    def _node_operation_guard(self, process_info, state):
+        if hasattr(type(self.runtime), "node_operation_guard"):
+            return self.runtime.node_operation_guard(process_info.process_id, state)
+        return nullcontext(lambda action: action())
+
+    def _dispatch_after_failure(self, process_info, source_id, version, target_id, *, retry=False):
+        kwargs = {}
+        if fence.emit_enabled():
+            kwargs["headers"] = fence.dispatch_headers({}, ExecuteFence(source_id, version, before_start=retry))
+        self.runtime.execute(
+            process_id=process_info.process_id,
+            node_id=target_id,
+            root_pipeline_id=process_info.root_pipeline_id,
+            parent_pipeline_id=process_info.top_pipeline_id,
+            **kwargs,
+        )
 
     def retry_node(self, node_id: str, data: Optional[dict] = None, loop_retry: bool = False):
         """
@@ -364,29 +408,6 @@ class Engine:
 
         process_info = self._ensure_state_is_fail_and_return_process_info(state)
 
-        if data is not None:
-            self.runtime.set_data_inputs(
-                node_id,
-                {
-                    k: DataInput(need_render=False if k in escape_render_keys else True, value=v)
-                    for k, v in data.items()
-                },
-            )
-
-        self._add_history(node_id, state)
-        loop_outputs_key = node.loop_outputs_key
-        if node.loop_enabled and loop_outputs_key:
-            pipeline_id = process_info.top_pipeline_id
-            loop_outputs = self.runtime.get_context_values(pipeline_id, {loop_outputs_key})
-            if loop_outputs:
-                outputs = loop_outputs[0].value
-                # 强制失败等场景可能尚未追加本轮输出，循环内重试只能移除属于本轮的末项。
-                last = outputs[-1] if isinstance(outputs, list) and outputs else None
-                if not loop_retry or (isinstance(last, dict) and last.get("inner_loop") == state.inner_loop):
-                    value = outputs[:-1] if loop_retry else []
-                    updated = ContextValue(key=loop_outputs_key, type=ContextValueType.PLAIN, value=value)
-                    self.runtime.update_context_values(pipeline_id, [updated])
-
         self.runtime.pre_retry_node(node_id, data)
         self.hook_dispatch(
             top_pipeline_id=process_info.top_pipeline_id,
@@ -396,30 +417,51 @@ class Engine:
             node=node,
         )
 
-        self.runtime.set_state(
-            node_id=node_id,
-            to_state=states.LOOP_READY if loop_retry else states.READY,
-            is_retry=False if loop_retry else True,
-            refresh_version=True,
-            clear_started_time=True,
-            clear_archived_time=True,
-        )
+        with self._node_operation_guard(process_info, state) as on_commit:
+            if data is not None:
+                self.runtime.set_data_inputs(
+                    node_id,
+                    {
+                        k: DataInput(need_render=False if k in escape_render_keys else True, value=v)
+                        for k, v in data.items()
+                    },
+                )
 
-        self.runtime.execute(
-            process_id=process_info.process_id,
-            node_id=node_id,
-            root_pipeline_id=process_info.root_pipeline_id,
-            parent_pipeline_id=process_info.top_pipeline_id,
-        )
+            self._add_history(node_id, state)
+            loop_outputs_key = node.loop_outputs_key
+            if node.loop_enabled and loop_outputs_key:
+                pipeline_id = process_info.top_pipeline_id
+                loop_outputs = self.runtime.get_context_values(pipeline_id, {loop_outputs_key})
+                if loop_outputs:
+                    outputs = loop_outputs[0].value
+                    # 强制失败等场景可能尚未追加本轮输出，循环内重试只能移除属于本轮的末项。
+                    last = outputs[-1] if isinstance(outputs, list) and outputs else None
+                    if not loop_retry or (isinstance(last, dict) and last.get("inner_loop") == state.inner_loop):
+                        value = outputs[:-1] if loop_retry else []
+                        updated = ContextValue(key=loop_outputs_key, type=ContextValueType.PLAIN, value=value)
+                        self.runtime.update_context_values(pipeline_id, [updated])
 
-        self.runtime.post_retry_node(node_id, data)
-        self.hook_dispatch(
-            top_pipeline_id=process_info.top_pipeline_id,
-            root_pipeline_id=process_info.root_pipeline_id,
-            node_id=node.id,
-            hook=HookType.POST_RETRY_NODE,
-            node=node,
-        )
+            version = self.runtime.set_state(
+                node_id=node_id,
+                to_state=states.LOOP_READY if loop_retry else states.READY,
+                is_retry=False if loop_retry else True,
+                refresh_version=True,
+                clear_started_time=True,
+                clear_archived_time=True,
+            )
+
+            def dispatch():
+                self._dispatch_after_failure(process_info, node_id, version, node_id, retry=True)
+                self.runtime.post_retry_node(node_id, data)
+                self.hook_dispatch(
+                    top_pipeline_id=process_info.top_pipeline_id,
+                    root_pipeline_id=process_info.root_pipeline_id,
+                    node_id=node.id,
+                    hook=HookType.POST_RETRY_NODE,
+                    node=node,
+                )
+
+            on_commit(dispatch)
 
     def retry_subprocess(self, node_id: str):
         """
@@ -440,29 +482,27 @@ class Engine:
 
         self.runtime.pre_retry_subprocess(node_id)
 
-        # reset pipeline stack
-        if process_info.pipeline_stack[-1] == node_id:
-            self.runtime.set_pipeline_stack(process_info.process_id, process_info.pipeline_stack[:-1])
+        with self._node_operation_guard(process_info, state) as on_commit:
+            # reset pipeline stack
+            if process_info.pipeline_stack[-1] == node_id:
+                self.runtime.set_pipeline_stack(process_info.process_id, process_info.pipeline_stack[:-1])
 
-        self._add_history(node_id, state)
+            self._add_history(node_id, state)
 
-        self.runtime.set_state(
-            node_id=node_id,
-            to_state=states.READY,
-            is_retry=True,
-            refresh_version=True,
-            clear_started_time=True,
-            clear_archived_time=True,
-        )
+            version = self.runtime.set_state(
+                node_id=node_id,
+                to_state=states.READY,
+                is_retry=True,
+                refresh_version=True,
+                clear_started_time=True,
+                clear_archived_time=True,
+            )
 
-        self.runtime.execute(
-            process_id=process_info.process_id,
-            node_id=node_id,
-            root_pipeline_id=process_info.root_pipeline_id,
-            parent_pipeline_id=process_info.top_pipeline_id,
-        )
+            def dispatch():
+                self._dispatch_after_failure(process_info, node_id, version, node_id, retry=True)
+                self.runtime.post_retry_subprocess(node_id)
 
-        self.runtime.post_retry_subprocess(node_id)
+            on_commit(dispatch)
 
     def skip_node(self, node_id: str, loop_skip: bool = False):
         """
@@ -508,33 +548,31 @@ class Engine:
         else:
             next_node_id = node.target_nodes[0]
 
-        self._add_history(node_id, state)
+        with self._node_operation_guard(process_info, state) as on_commit:
+            self._add_history(node_id, state)
 
-        self.runtime.set_state(
-            node_id=node_id,
-            to_state=states.FINISHED,
-            is_skip=True,
-            refresh_version=True,
-            set_archive_time=True,
-        )
+            version = self.runtime.set_state(
+                node_id=node_id,
+                to_state=states.FINISHED,
+                is_skip=True,
+                refresh_version=True,
+                set_archive_time=True,
+            )
 
-        # 跳过节点时不再做节点输出提取到上下文的操作
-        # 因为节点失败的位置未知，可能提取出来的变量是无法预知的，会导致不可预知的行为
-        self.runtime.execute(
-            process_id=process_info.process_id,
-            node_id=next_node_id,
-            root_pipeline_id=process_info.root_pipeline_id,
-            parent_pipeline_id=process_info.top_pipeline_id,
-        )
+            # 跳过节点时不再做节点输出提取到上下文的操作
+            # 因为节点失败的位置未知，可能提取出来的变量是无法预知的，会导致不可预知的行为
+            def dispatch():
+                self._dispatch_after_failure(process_info, node_id, version, next_node_id)
+                self.runtime.post_skip_node(node_id)
+                self.hook_dispatch(
+                    top_pipeline_id=process_info.top_pipeline_id,
+                    root_pipeline_id=process_info.root_pipeline_id,
+                    node_id=node.id,
+                    hook=HookType.POST_SKIP_NODE,
+                    node=node,
+                )
 
-        self.runtime.post_skip_node(node_id)
-        self.hook_dispatch(
-            top_pipeline_id=process_info.top_pipeline_id,
-            root_pipeline_id=process_info.root_pipeline_id,
-            node_id=node.id,
-            hook=HookType.POST_SKIP_NODE,
-            node=node,
-        )
+            on_commit(dispatch)
 
     def skip_exclusive_gateway(self, node_id: str, flow_id: str):
         """
@@ -559,24 +597,22 @@ class Engine:
 
         self.runtime.pre_skip_exclusive_gateway(node_id, flow_id)
 
-        self._add_history(node_id, state)
+        with self._node_operation_guard(process_info, state) as on_commit:
+            self._add_history(node_id, state)
 
-        self.runtime.set_state(
-            node_id=node_id,
-            to_state=states.FINISHED,
-            is_skip=True,
-            refresh_version=True,
-            set_archive_time=True,
-        )
+            version = self.runtime.set_state(
+                node_id=node_id,
+                to_state=states.FINISHED,
+                is_skip=True,
+                refresh_version=True,
+                set_archive_time=True,
+            )
 
-        self.runtime.execute(
-            process_id=process_info.process_id,
-            node_id=next_node_id,
-            root_pipeline_id=process_info.root_pipeline_id,
-            parent_pipeline_id=process_info.top_pipeline_id,
-        )
+            def dispatch():
+                self._dispatch_after_failure(process_info, node_id, version, next_node_id)
+                self.runtime.post_skip_exclusive_gateway(node_id, flow_id)
 
-        self.runtime.post_skip_exclusive_gateway(node_id, flow_id)
+            on_commit(dispatch)
 
     def skip_conditional_parallel_gateway(self, node_id: str, flow_ids: list, converge_gateway_id: str):
         """
@@ -601,40 +637,67 @@ class Engine:
         process_info = self._ensure_state_is_fail_and_return_process_info(state)
         process_id = process_info.process_id
 
-        self.runtime.pre_skip_conditional_parallel_gateway(node_id, flow_ids, converge_gateway_id)
+        if not isinstance(flow_ids, list) or not flow_ids:
+            raise InvalidOperationError("select at least one outgoing flow of gateway({})".format(node_id))
+        if any(not isinstance(flow_id, str) or flow_id not in node.targets for flow_id in flow_ids):
+            raise InvalidOperationError("invalid outgoing flow of gateway({})".format(node_id))
+        if len(set(flow_ids)) != len(flow_ids):
+            raise InvalidOperationError("duplicate outgoing flow of gateway({})".format(node_id))
+        if not converge_gateway_id or converge_gateway_id != node.converge_gateway_id:
+            raise InvalidOperationError("invalid converge gateway for gateway({})".format(node_id))
 
-        self.runtime.sleep(process_id)
-        fork_targets = [node.targets[flow_id] for flow_id in flow_ids]
-        from_to = {target: converge_gateway_id for target in fork_targets}
-        dispatch_processes = self.runtime.fork(
-            parent_id=process_info.process_id,
-            root_pipeline_id=process_info.root_pipeline_id,
-            pipeline_stack=process_info.pipeline_stack,
-            from_to=from_to,
-        )
-        children = [d.process_id for d in dispatch_processes]
-        self.runtime.join(process_id, children)
+        # 仅在当前失败版本仍占有休眠进程时创建分支，事务提交后再派发。
+        with self._node_operation_guard(process_info, state) as on_commit:
+            self.runtime.pre_skip_conditional_parallel_gateway(node_id, flow_ids, converge_gateway_id)
 
-        # 必须先刷新网关版本再派发：子进程结束时按网关当前版本生成唤醒父进程的令牌，先派发会取到旧版本
-        self._add_history(node_id, state)
-
-        self.runtime.set_state(
-            node_id=node_id,
-            to_state=states.FINISHED,
-            is_skip=True,
-            refresh_version=True,
-            set_archive_time=True,
-        )
-
-        for d in dispatch_processes:
-            self.runtime.execute(
-                process_id=d.process_id,
-                node_id=d.node_id,
+            self.runtime.sleep(process_id)
+            fork_targets = [node.targets[flow_id] for flow_id in flow_ids]
+            from_to = {target: converge_gateway_id for target in fork_targets}
+            dispatch_processes = self.runtime.fork(
+                parent_id=process_info.process_id,
                 root_pipeline_id=process_info.root_pipeline_id,
-                parent_pipeline_id=process_info.top_pipeline_id,
+                pipeline_stack=process_info.pipeline_stack,
+                from_to=from_to,
+            )
+            children = [d.process_id for d in dispatch_processes]
+            self.runtime.join(process_id, children)
+
+            # 必须先刷新网关版本再派发：子进程结束时按网关当前版本生成唤醒父进程的令牌，先派发会取到旧版本
+            self._add_history(node_id, state)
+
+            self.runtime.set_state(
+                node_id=node_id,
+                to_state=states.FINISHED,
+                is_skip=True,
+                refresh_version=True,
+                set_archive_time=True,
             )
 
-        self.runtime.post_skip_conditional_parallel_gateway(node_id, flow_ids, converge_gateway_id)
+            # Capture the versions before commit, while a read failure can still roll back the fork.
+            children_fences = self._children_fences(dispatch_processes)
+
+            def dispatch_branches():
+                error = None
+                for branch in dispatch_processes:
+                    kwargs = {}
+                    if branch.process_id in children_fences:
+                        kwargs["headers"] = fence.dispatch_headers({}, children_fences[branch.process_id])
+                    try:
+                        self.runtime.execute(
+                            process_id=branch.process_id,
+                            node_id=branch.node_id,
+                            root_pipeline_id=process_info.root_pipeline_id,
+                            parent_pipeline_id=process_info.top_pipeline_id,
+                            **kwargs,
+                        )
+                    except Exception as exc:
+                        logger.exception("Failed to dispatch child %s of gateway %s", branch.process_id, node_id)
+                        error = exc
+                if error is not None:
+                    raise error
+                self.runtime.post_skip_conditional_parallel_gateway(node_id, flow_ids, converge_gateway_id)
+
+            on_commit(dispatch_branches)
 
     def forced_fail_activity(self, node_id: str, ex_data: str, send_post_set_state_signal: bool = True):
         """
@@ -675,31 +738,43 @@ class Engine:
             node=node,
         )
 
-        outputs = self.runtime.get_execution_data_outputs(node_id)
+        with self._node_operation_guard(process_info, state) as on_commit:
+            outputs = self.runtime.get_execution_data_outputs(node_id)
 
-        outputs["ex_data"] = ex_data
-        outputs["_forced_failed"] = True
+            outputs["ex_data"] = ex_data
+            outputs["_forced_failed"] = True
 
-        old_ver = state.version
-        new_ver = self.runtime.set_state(
-            node_id=node_id,
-            to_state=states.FAILED,
-            refresh_version=True,
-            set_archive_time=True,
-            send_post_set_state_signal=send_post_set_state_signal,
-        )
+            old_ver = state.version
+            new_ver = self.runtime.set_state(
+                node_id=node_id,
+                to_state=states.FAILED,
+                refresh_version=True,
+                set_archive_time=True,
+                send_post_set_state_signal=send_post_set_state_signal,
+            )
 
-        self.runtime.set_execution_data_outputs(node_id, outputs)
+            self.runtime.set_execution_data_outputs(node_id, outputs)
 
-        self.runtime.kill(process_id)
+            self.runtime.kill(process_id)
 
-        self.runtime.post_forced_fail_activity(node_id, ex_data, old_ver, new_ver)
-        self.hook_dispatch(
-            top_pipeline_id=process_info.top_pipeline_id,
-            root_pipeline_id=process_info.root_pipeline_id,
-            node_id=node.id,
-            hook=HookType.POST_FORCED_FAIL_ACTIVITY,
-            node=node,
+            def post_failure():
+                self.runtime.post_forced_fail_activity(node_id, ex_data, old_ver, new_ver)
+                self.hook_dispatch(
+                    top_pipeline_id=process_info.top_pipeline_id,
+                    root_pipeline_id=process_info.root_pipeline_id,
+                    node_id=node.id,
+                    hook=HookType.POST_FORCED_FAIL_ACTIVITY,
+                    node=node,
+                )
+
+            on_commit(post_failure)
+
+    def _is_paused_callback(self, state, schedule):
+        return (
+            self._guard_pause
+            and state.name == states.SUSPENDED
+            and state.started_time is not None
+            and schedule.type in (ScheduleType.CALLBACK, ScheduleType.MULTIPLE_CALLBACK)
         )
 
     def callback(self, node_id: str, version: str, data: dict):
@@ -736,6 +811,9 @@ class Engine:
 
         if schedule.expired:
             raise InvalidOperationError("schedule is already expired")
+
+        if self._is_paused_callback(state, schedule):
+            raise InvalidOperationError("node({}) is suspended, resume before callback".format(node_id))
 
         data_id: int = self.runtime.set_callback_data(node_id, state.version, data)
         callback_data: CallbackData = self.runtime.get_callback_data(data_id)
@@ -1031,17 +1109,15 @@ class Engine:
                     return
 
                 # 检测流程栈中是否有被暂停的流程
-                for pid in process_info.pipeline_stack:
-                    if node_state_map[pid] == states.SUSPENDED:
-                        logger.info(
-                            "[pipeline-trace](root_pipeline: %s) process %s suspended by subprocess %s",
-                            process_info.root_pipeline_id,
-                            process_id,
-                            pid,
-                        )
-
-                        self.runtime.suspend(process_id, pid)
+                paused = next(
+                    (pid for pid in process_info.pipeline_stack if node_state_map[pid] == states.SUSPENDED), None
+                )
+                if paused is not None:
+                    if self._suspend_if_paused(process_id, current_node_id, paused):
+                        logger.info("process %s suspended by pipeline %s", process_id, paused)
                         return
+                    # A resume won the race. Check the entire stack again, including revocation.
+                    continue
 
                 node = self.runtime.get_node(current_node_id)
                 node_state = self.runtime.get_state_or_none(current_node_id)
@@ -1073,7 +1149,11 @@ class Engine:
                 reset_mark_bit = False
 
                 if node_state:
-                    if interrupter.recover_point and not interrupter.recover_point.state_already_exist:
+                    if (
+                        interrupter.recover_point
+                        and not interrupter.recover_point.state_already_exist
+                        and node_state.name not in (states.SUSPENDED, states.READY)
+                    ):
                         interrupter.check_and_set(
                             ExecuteKeyPoint.SET_NODE_RUNNING_PRE_CHECK_DONE, state_already_exist=False
                         )
@@ -1113,14 +1193,16 @@ class Engine:
 
                         # 检测节点是否被预约暂停
                         if node_state.name == states.SUSPENDED:
-                            # 预约暂停的节点在预约时获取不到 root_id 和 parent_id，故在此进行设置
-                            self.runtime.set_state_root_and_parent(
-                                node_id=current_node_id,
-                                root_id=process_info.root_pipeline_id,
-                                parent_id=process_info.top_pipeline_id,
-                            )
+                            # 支持条件暂停的运行时在锁内补齐预约节点的归属。
+                            if not self._guard_pause:
+                                self.runtime.set_state_root_and_parent(
+                                    node_id=current_node_id,
+                                    root_id=process_info.root_pipeline_id,
+                                    parent_id=process_info.top_pipeline_id,
+                                )
 
-                            self.runtime.suspend(process_id, current_node_id)
+                            if not self._suspend_if_paused(process_id, current_node_id, current_node_id):
+                                continue
 
                             logger.info(
                                 "[pipeline-trace](root_pipeline: %s) process %s suspended by node %s",
@@ -1161,6 +1243,10 @@ class Engine:
                 if interrupter.recover_point and interrupter.recover_point.running_node_version:
                     version = interrupter.recover_point.running_node_version
                 else:
+                    # A concurrent appointment can win both the first INSERT and a READY update.
+                    guard = {}
+                    if self._guard_pause and (node_state is None or node_state.name == states.READY):
+                        guard["expected_state"] = node_state
                     version = self.runtime.set_state(
                         node_id=current_node_id,
                         to_state=states.RUNNING,
@@ -1175,7 +1261,10 @@ class Engine:
                         reset_error_ignored=reset_mark_bit,
                         refresh_version=reset_mark_bit,
                         ignore_boring_set=ignore_boring_set,
+                        **guard,
                     )
+                    if guard and version is None:
+                        continue
                 interrupter.check_and_set(ExecuteKeyPoint.SET_NODE_RUNNING_DONE, running_node_version=version)
 
                 set_node_info(CurrentNodeInfo(node_id=current_node_id, version=version, loop=loop))
@@ -1431,7 +1520,9 @@ class Engine:
                     schedule.version,
                     state.name,
                 )
-                self.runtime.expire_schedule(schedule_id)
+                # 旧版预约暂停期间到达的消息不能使原回调失效。
+                if not self._is_paused_callback(state, schedule):
+                    self.runtime.expire_schedule(schedule_id)
                 return
 
             # try to get lock
@@ -1535,6 +1626,19 @@ class Engine:
                 self.runtime.beat(process_id)
             except Exception:
                 pass
+
+            # A competing callback may finish after our initial read but before we acquire the lock.
+            # Recovery of an already executed handler still has to complete output processing.
+            recovered = interrupter.recover_point
+            if callback_data_id and not (
+                recovered and (recovered.schedule_result or recovered.handler_data.service_scheduled)
+            ):
+                current = self.runtime.get_state(node_id)
+                if current.version != schedule.version:
+                    raise StaleExecutionError("callback version changed at node({})".format(node_id))
+                if current.name != states.RUNNING:
+                    self.runtime.release_schedule_lock(schedule_id)
+                    return
 
             # fetch callback data
             callback_data = None
