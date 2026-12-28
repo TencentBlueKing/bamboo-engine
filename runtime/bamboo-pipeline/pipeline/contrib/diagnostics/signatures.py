@@ -24,6 +24,8 @@ from pipeline.contrib.diagnostics import conf
 from pipeline.contrib.diagnostics.case_types import (
     CHILD_START_LOST,
     EXECUTE_DISPATCH_LOST,
+    INITIAL_DISPATCH_LOST,
+    RETRY_DISPATCH_LOST,
     SYNC_ADVANCE_STALLED,
     PARENT_WAKEUP_LOST,
     POLL_DISPATCH_LOST,
@@ -134,6 +136,40 @@ def _hit(
         related_objects=related,
         recommended_actions=["inspect_node_runtime_readiness"],
         forbidden_actions=[],
+        message=message,
+    )
+
+
+def detect_entry_dispatch_lost(process, ctx):
+    """S8/S9 仅报告启动或重试后长时间没有进展的入口。"""
+    if process.dead or not process.asleep or _parked(process):
+        return None
+    if process.last_heartbeat > _cutoff(ctx, conf.signature_fast_threshold_seconds()):
+        return None
+    node_id = process.current_node_id
+    if not node_id:
+        if process.parent_id != -1 or process.destination_id:
+            return None
+        kind, signature, version = INITIAL_DISPATCH_LOST, "S8", "initial"
+        node_id = process.root_pipeline_id
+        message = "根进程长时间未进入首节点"
+    else:
+        state = ctx.states.get(node_id)
+        if not state or state.name != states.READY or not state.retry or state.root_id != process.root_pipeline_id:
+            return None
+        if state.started_time or state.archived_time or (node_id, state.version) in ctx.schedules:
+            return None
+        kind, signature, version = RETRY_DISPATCH_LOST, "S9", state.version
+        # 重试不会更新进程心跳，心跳时间不能用作重试开始时间。
+        message = "重试节点仍为 READY，进程心跳已超时，请核对派发和排队情况"
+    return _hit(
+        kind,
+        signature,
+        "critical",
+        process,
+        node_id,
+        version,
+        derived_message="",
         message=message,
     )
 
@@ -300,9 +336,11 @@ def detect_parent_wakeup_lost(child, ctx):
 
 
 def detect_child_start_lost(child, ctx):
-    """S6：父进程已 fork 并开始等待，但启动子进程的执行消息没有被消费，子进程从未跑过。"""
+    """分支首节点未启动时，休眠中的子进程按 S6 判断，已唤醒的只做诊断。"""
     parent = ctx.parents.get(child.parent_id)
-    if not _asleep_alive(child) or parent is None or not _asleep_alive(parent) or parent.need_ack <= 0:
+    if parent is None or not _asleep_alive(parent) or parent.need_ack <= 0:
+        return None
+    if child.dead or _parked(child) or not child.current_node_id:
         return None
     node_id = child.current_node_id
     state = ctx.states.get(node_id)
@@ -313,6 +351,28 @@ def detect_child_start_lost(child, ctx):
             return None
     if child.last_heartbeat > _cutoff(ctx, conf.signature_fast_threshold_seconds()):
         return None
+    if not child.asleep:
+        gateway = ctx.nodes.get(parent.current_node_id) or {}
+        targets = gateway.get("targets")
+        if (
+            gateway.get("type") not in FORK_GATEWAY_TYPES
+            or gateway.get("converge_gateway_id") != child.destination_id
+            or not isinstance(targets, dict)
+            or node_id not in targets.values()
+        ):
+            return None
+        return _hit(
+            INITIAL_DISPATCH_LOST,
+            "S8",
+            "critical",
+            child,
+            node_id,
+            "initial",
+            derived_message="",
+            message="子进程已唤醒，尚未进入分支首节点，请核对执行进度",
+            extra_evidence={"parent_process_id": parent.id},
+            related_extra={"parent_process_id": parent.id},
+        )
     return _hit(
         CHILD_START_LOST,
         "S6",
@@ -337,6 +397,7 @@ def evaluate(processes, ctx, slow):
             found = [detect_parent_wakeup_lost(process, ctx)]
         else:
             found = [
+                detect_entry_dispatch_lost(process, ctx),
                 detect_execute_dispatch_lost(process, ctx),
                 detect_sync_advance_stalled(process, ctx),
                 detect_poll_dispatch_lost(process, ctx, continuation=False),

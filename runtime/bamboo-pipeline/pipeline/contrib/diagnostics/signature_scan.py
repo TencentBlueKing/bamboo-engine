@@ -39,8 +39,9 @@ FAST_WINDOW_GRACE_SECONDS = 60
 
 
 def _candidates():
+    # S5 检查已结束的子进程，S6/S8 检查尚未进入分支首节点的休眠或已唤醒子进程。
     alive = Q(dead=False) if conf.sync_advance_enabled() else Q(dead=False, asleep=True)
-    return Process.objects.defer("pipeline_stack").filter(alive | Q(dead=True, parent_id__gt=0))
+    return Process.objects.defer("pipeline_stack").filter(alive | Q(parent_id__gt=0))
 
 
 def _confirm(found, confirm_seconds, now):
@@ -100,7 +101,7 @@ def _scan_tier(name, threshold_seconds, slow, now, dry_run, max_rows, confirm_se
 def scan_signatures(
     now=None, dry_run=False, max_rows=None, confirm_seconds=None, start_override=None, force=False, tiers=None
 ):
-    """快档（心跳刚跨过快档阈值加一分钟，默认 5+1 分钟）查 S1/S2/S5/S6，慢档（跨过 30 分钟）再查一遍并加上 S3。
+    """快档（心跳刚跨过快档阈值加一分钟，默认 5+1 分钟）查 S1/S2/S5/S6/S8/S9，慢档（跨过 30 分钟）再查一遍并加上 S3。
 
     每个进程在每一档只在跨线那一轮被检查一次；跨线之后才出现的形态由慢档或窗口扫描兜底。
     """
