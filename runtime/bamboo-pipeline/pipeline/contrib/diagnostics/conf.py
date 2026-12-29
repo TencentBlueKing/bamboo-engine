@@ -107,6 +107,11 @@ def poll_exclude_codes():
     return frozenset(_split(_get_setting("POLL_EXCLUDE_CODES", ())))
 
 
+def poll_wait_resolver():
+    """可选的业务判定函数或其导入路径，接收根流程 ID 和当前节点状态。"""
+    return _get_setting("POLL_WAIT_RESOLVER", None)
+
+
 def signature_close_batch():
     return _get_setting("SIGNATURE_CLOSE_BATCH", 500)
 

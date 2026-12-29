@@ -379,6 +379,24 @@ class DiagnosticRulesTestCase(TransactionTestCase):
         self.assertEqual(hits[0].related_objects["process_id"], process.id)
         self.assertEqual(hits[0].related_objects["schedule_id"], schedule.id)
 
+    def test_failed_sleeping_process_ignores_finished_schedules_across_loops(self):
+        p = self._create_process(160, dead=False, asleep=True)
+        self._create_state("node-rules", version="v101", name=states.FAILED)
+        for loop in range(1, 102):
+            self._create_schedule(200 + loop, p.id, "node-rules", version="v%d" % loop, finished=True)
+        self.assertEqual(diagnose_snapshot(self._snapshot(), stall_seconds=86400), [])
+
+    def test_only_current_schedule_can_be_stuck(self):
+        p = self._create_process(161, dead=False, asleep=True)
+        self._create_state("node-rules", version="current")
+        self._create_schedule(162, p.id, "node-rules", version="old", finished=True)
+        self._create_schedule(163, p.id, "node-rules", version="older", scheduling=True)
+        self._create_schedule(164, p.id, "node-rules", version="current", finished=True)
+        hits = diagnose_snapshot(self._snapshot(), stall_seconds=3600)
+        self.assertEqual(
+            [(h.type, h.evidence["schedule_id"]) for h in hits], [("schedule_finished_but_process_not_exited", 164)]
+        )
+
     def test_schedule_finished_not_reported_for_suspended_process(self):
         process = self._create_process(120, dead=False, suspended=True, suspended_by="root-rules")
         self._create_state("node-rules")

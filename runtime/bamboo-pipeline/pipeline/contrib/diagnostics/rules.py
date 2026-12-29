@@ -1,13 +1,18 @@
 # -*- coding: utf-8 -*-
 
+import logging
 from collections import defaultdict
+
+from django.utils.module_loading import import_string
 
 from bamboo_engine.eri import ScheduleType
 
+from pipeline.contrib.diagnostics import conf
 from pipeline.contrib.diagnostics.types import DiagnosticHit
 from pipeline.engine import states
 
 
+logger = logging.getLogger(__name__)
 TERMINAL_STATES = frozenset([states.FINISHED, states.FAILED, states.REVOKED])
 CALLBACK_SCHEDULE_TYPES = frozenset([ScheduleType.CALLBACK.value, ScheduleType.MULTIPLE_CALLBACK.value])
 
@@ -48,8 +53,33 @@ def _has_full_process_view(snapshot):
     return not snapshot.node_id and snapshot.process_id is None
 
 
-def _all_live_processes_parked(snapshot, states_by_node):
-    """整条流程的存活进程都停在人工停车点（用户暂停 / 节点失败等重试）。
+def _expected_poll_wait(root_id, process, state, schedules):
+    """仅在本轮轮询已经执行过且仍在等待时，允许业务确认下次唤醒时间未到。"""
+    if state is None or state.name != states.RUNNING or not process.asleep:
+        return False
+    resolver = conf.poll_wait_resolver()
+    if not resolver or not any(
+        schedule.process_id == process.id
+        and schedule.version == state.version
+        and _schedule_type_value(schedule) == ScheduleType.POLL.value
+        and not schedule.finished
+        and not schedule.expired
+        and not schedule.scheduling
+        and schedule.schedule_times > 0
+        for schedule in schedules
+    ):
+        return False
+    try:
+        if isinstance(resolver, str):
+            resolver = import_string(resolver)
+        return resolver(root_id, state) is True
+    except Exception:
+        logger.exception("Cannot determine expected poll wait for node %s", state.node_id)
+        return False
+
+
+def _all_live_processes_parked(snapshot, states_by_node, schedules_by_node):
+    """整条流程的存活进程都在正常等待（暂停、失败等重试或未到唤醒时间）。
 
     停车期间不推进是设计内行为，心跳必然停摆，兜底判据不能把它当成停滞。
 
@@ -70,6 +100,11 @@ def _all_live_processes_parked(snapshot, states_by_node):
             continue
         state = states_by_node.get(process.current_node_id)
         if state is not None and _parked_at_failed_node(process, state):
+            parked_seen = True
+            continue
+        if _expected_poll_wait(
+            snapshot.root_pipeline_id, process, state, schedules_by_node.get(process.current_node_id, ())
+        ):
             parked_seen = True
             continue
         return False
@@ -190,9 +225,17 @@ def _callback_lock_conflicts(schedules_by_node, callbacks_by_node, states_by_nod
     return hits
 
 
-def _schedule_lock_stuck(snapshot):
-    hits = []
+def _current_schedules(snapshot, states_by_node):
+    # 循环和重试会复用节点 ID；历史版本的锁和完成标志都不能说明本轮卡住。
     for schedule in sorted(snapshot.schedules, key=lambda item: item.id):
+        state = states_by_node.get(schedule.node_id)
+        if state is None or schedule.version == state.version:
+            yield schedule
+
+
+def _schedule_lock_stuck(schedules):
+    hits = []
+    for schedule in schedules:
         if schedule.scheduling and not schedule.finished and not schedule.expired:
             hits.append(
                 _hit(
@@ -373,18 +416,14 @@ def _multiple_sleep_process_for_node(processes_by_node):
     return hits
 
 
-def _schedule_finished_but_process_not_exited(snapshot, processes_by_id):
+def _schedule_finished_but_process_not_exited(schedules, processes_by_id, states_by_node):
     hits = []
-    for schedule in sorted(snapshot.schedules, key=lambda item: item.id):
+    for schedule in schedules:
         process = processes_by_id.get(schedule.process_id)
-        if process is not None and _parked_by_user(process):
+        state = states_by_node.get(schedule.node_id)
+        if process is None or state is None or _parked_by_user(process) or _parked_at_failed_node(process, state):
             continue
-        if (
-            process is not None
-            and schedule.finished
-            and not process.dead
-            and process.current_node_id == schedule.node_id
-        ):
+        if schedule.finished and not process.dead and process.current_node_id == schedule.node_id:
             hits.append(
                 _hit(
                     "schedule_finished_but_process_not_exited",
@@ -429,9 +468,10 @@ def diagnose_snapshot(snapshot, stall_seconds=None):
     hits.extend(_callback_lock_conflicts(schedules_by_node, callbacks_by_node, states_by_node))
     hits.extend(_missing_state_for_live_process(snapshot, states_by_node))
     hits.extend(_process_alive_but_terminal_state(snapshot, states_by_node))
-    hits.extend(_schedule_lock_stuck(snapshot))
+    current_schedules = list(_current_schedules(snapshot, states_by_node))
+    hits.extend(_schedule_lock_stuck(current_schedules))
     hits.extend(_parallel_ack_not_converged(snapshot))
-    hits.extend(_schedule_finished_but_process_not_exited(snapshot, processes_by_id))
+    hits.extend(_schedule_finished_but_process_not_exited(current_schedules, processes_by_id, states_by_node))
     hits.extend(_multiple_sleep_process_for_node(processes_by_node))
 
     if stall_seconds is not None:
@@ -442,7 +482,7 @@ def diagnose_snapshot(snapshot, stall_seconds=None):
         not hits
         and stall_seconds is not None
         and not _waiting_external_callback(snapshot, states_by_node, schedules_by_node)
-        and not _all_live_processes_parked(snapshot, states_by_node)
+        and not _all_live_processes_parked(snapshot, states_by_node, schedules_by_node)
     ):
         hits = [_stalled_no_progress_hit(snapshot, stall_seconds)]
 
