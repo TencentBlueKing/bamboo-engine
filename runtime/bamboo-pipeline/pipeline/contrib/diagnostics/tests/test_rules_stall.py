@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
 
 import types
+from unittest.mock import Mock
+
+from django.test import override_settings
 
 from bamboo_engine.eri import ScheduleType
 
@@ -87,6 +90,37 @@ def test_fallback_hit_for_poll_schedule():
     """POLL 每次轮询都会 beat，静默说明轮询已经停了，要报。"""
     hits = diagnose_snapshot(_waiting_snapshot(ScheduleType.POLL), stall_seconds=7200)
     assert [hit.type for hit in hits] == ["stalled_no_progress"]
+
+
+def test_expected_poll_wait_only_suppresses_the_fallback_for_current_schedule():
+    snapshot = _waiting_snapshot(ScheduleType.POLL)
+    schedule = snapshot.schedules[0]
+    schedule.schedule_times = 1
+    resolver = Mock(return_value=True)
+    with override_settings(PIPELINE_DIAGNOSTICS_POLL_WAIT_RESOLVER=resolver):
+        assert diagnose_snapshot(snapshot, stall_seconds=7200) == []
+        resolver.assert_called_once_with("root-1", snapshot.states[0])
+        for field, value in (("expired", True), ("schedule_times", 0), ("process_id", 2)):
+            orig = getattr(schedule, field)
+            setattr(schedule, field, value)
+            assert diagnose_snapshot(snapshot, stall_seconds=7200)[0].type == "stalled_no_progress"
+            setattr(schedule, field, orig)
+        resolver.assert_called_once()
+        resolver.side_effect = ValueError("unknown timing")
+        assert diagnose_snapshot(snapshot, stall_seconds=7200)[0].type == "stalled_no_progress"
+
+
+def test_timer_does_not_hide_a_stalled_parallel_branch():
+    snapshot = _waiting_snapshot(ScheduleType.POLL)
+    other = _waiting_snapshot(ScheduleType.POLL, node="other")
+    other.processes[0].id = other.schedules[0].process_id = 2
+    snapshot.processes.extend(other.processes)
+    snapshot.states.extend(other.states)
+    snapshot.schedules.extend(other.schedules)
+    for schedule in snapshot.schedules:
+        schedule.schedule_times = 1
+    with override_settings(PIPELINE_DIAGNOSTICS_POLL_WAIT_RESOLVER=lambda root, state: state.node_id == "n1"):
+        assert diagnose_snapshot(snapshot, stall_seconds=7200)[0].type == "stalled_no_progress"
 
 
 def test_fallback_hit_when_callback_schedule_expired():
