@@ -11,6 +11,7 @@ an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express o
 specific language governing permissions and limitations under the License.
 """
 
+import ast
 import copy
 import datetime
 import io
@@ -18,10 +19,11 @@ from unittest import mock
 
 from django.test import TestCase
 
-from pipeline.core.data import expression, mako_safety, sandbox
+from pipeline.core.data import expression, mako_safety, sandbox, sandbox_builder
 from pipeline.core.data.expression import format_constant_key, deformat_constant_key
 from pipeline.utils.mako_utils.checker import check_mako_template_safety
 from pipeline.utils.mako_utils.exceptions import ForbiddenMakoTemplateException
+from pipeline.utils.mako_utils.visitors import StrictNodeVisitor
 
 
 _COMMAND_PATCHES = []
@@ -271,6 +273,45 @@ class TestMakoNameWhitelist(TestCase):
     def _set_mode(self, mode, extra=()):
         self._BambooSettings.MAKO_TEMPLATE_NAME_WHITELIST_MODE = mode
         self._BambooSettings.MAKO_TEMPLATE_NAME_EXTRA_WHITELIST = frozenset(extra)
+
+    def test_configured_module_results_and_local_names(self):
+        self._set_mode("enforce")
+        modules = {name: name for name in ("datetime", "json", "re", "time")}
+        cases = [
+            ('${json.loads(data)["name"].strip()}', {"data": '{"name": " Alice "}'}, "Alice"),
+            ('${re.split(",", text)[0].upper()}', {"text": "blue,green"}, "BLUE"),
+            ('${(datetime.datetime(2025, 1, 1) - datetime.timedelta(days=1)).strftime("%Y-%m-%d")}', {}, "2024-12-31"),
+            ("${[time + 1 for time in times]}", {"times": [1, 2]}, "[2, 3]"),
+            ("${(lambda time: time + 1)(2)}", {}, "3"),
+            ('${[time.strip() for time in re.split(",", text) if time]}', {"text": " x , y "}, "['x', 'y']"),
+        ]
+        with mock.patch.object(self._BambooSettings, "MAKO_SANDBOX_IMPORT_MODULES", modules), mock.patch.object(
+            expression, "SANDBOX", sandbox_builder.build_sandbox(expression.MAKO_SANDBOX_SHIELD_WORDS, modules)
+        ):
+            for template, context, expected in cases:
+                with self.subTest(template=template):
+                    self.assertEqual(expression.ConstantTemplate(template).resolve_data(context), expected)
+
+    def test_local_name_binding_order(self):
+        with mock.patch.object(self._BambooSettings, "MAKO_SANDBOX_IMPORT_MODULES", {"time": "time"}):
+            for expr in ("[time for time in time]", "(lambda time=time: time)()", "([time for time in values], time)"):
+                with self.subTest(expr=expr), self.assertRaises(ForbiddenMakoTemplateException):
+                    visitor = mako_safety.WhitelistNameVisitor({"time", "values"})
+                    visitor.visit(ast.parse(expr, mode="eval"))
+
+    def test_imported_module_expressions(self):
+        for statement in (
+            "import datetime; datetime.datetime.now()",
+            "from datetime import datetime; datetime.now()",
+            "import re; re.match('a', 'abc')",
+            "import random; random.randint(1, 3)",
+            "import json; json.loads(data)",
+            "import math; math.ceil(0.5)",
+        ):
+            with self.subTest(statement=statement):
+                StrictNodeVisitor().visit(ast.parse(statement))
+        with self.assertRaises(ForbiddenMakoTemplateException):
+            StrictNodeVisitor(white_list_modules=["math"]).visit(ast.parse("import random"))
 
     def test_existing_format_expressions_only_blocked_in_enforce(self):
         from types import SimpleNamespace

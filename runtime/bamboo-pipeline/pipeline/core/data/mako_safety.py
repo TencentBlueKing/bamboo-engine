@@ -17,10 +17,12 @@ import re
 
 from mako import parsetree
 
+from bamboo_engine.utils import mako_safety as engine_mako_safety
 from bamboo_engine.utils.mako_safety import (
+    DANGEROUS_ATTR_NAMES,
     FRAME_INTROSPECTION_ATTRS,
-    configured_import_aliases,
-    import_chain_violation,
+    MAKO_STRICT_RESERVED_NAMESPACES,
+    contains_name,
     resolve_attr_chain,
 )
 from pipeline.utils.mako_utils.code_extract import MakoNodeCodeExtractor
@@ -28,6 +30,10 @@ from pipeline.utils.mako_utils.exceptions import ForbiddenMakoTemplateException
 
 
 logger = logging.getLogger("root")
+
+# 保留 legacy 调用方已有的模块入口。
+configured_import_aliases = engine_mako_safety.configured_import_aliases
+import_chain_violation = engine_mako_safety.import_chain_violation
 
 
 # 与 ``MAKO_SANDBOX_SHIELD_WORDS`` 不重叠的"安全内建函数"集合。
@@ -78,47 +84,6 @@ MAKO_RESERVED_NAMESPACES = frozenset(
     }
 )
 
-# attr 链路危险字段，详见 ``bamboo_engine.utils.mako_safety.DANGEROUS_ATTR_NAMES``。
-DANGEROUS_ATTR_NAMES = frozenset(
-    {
-        "os",
-        "sys",
-        "subprocess",
-        "shutil",
-        "ctypes",
-        "socket",
-        "_thread",
-        "threading",
-        "builtins",
-        "__builtins__",
-        "modules",
-        "popen",
-        "popen2",
-        "popen3",
-        "popen4",
-        "system",
-        "spawnl",
-        "spawnle",
-        "spawnlp",
-        "spawnlpe",
-        "spawnv",
-        "spawnve",
-        "spawnvp",
-        "spawnvpe",
-        "execl",
-        "execle",
-        "execlp",
-        "execlpe",
-        "execv",
-        "execve",
-        "execvp",
-        "execvpe",
-        "fork",
-        "forkpty",
-        "kill",
-    }
-)
-
 # .format 保留 off/warn 下的存量兼容，仅 enforce 检查；format_map 仍始终拒绝。
 FORBIDDEN_TEMPLATE_METHODS = {"format_map"}
 SAFE_FILTERS = {"n", "h", "x", "u", "trim", "entity", "unicode", "str"}
@@ -158,13 +123,17 @@ class SingleLineNodeVisitor(ast.NodeVisitor):
         if node.attr in FORBIDDEN_TEMPLATE_METHODS:
             raise ForbiddenMakoTemplateException("can not call forbidden method")
         root_kind, root_name, _attrs = resolve_attr_chain(node)
-        if root_kind == "name" and root_name in MAKO_RESERVED_NAMESPACES:
+        if (root_kind == "name" and root_name in MAKO_RESERVED_NAMESPACES) or contains_name(
+            node.value, MAKO_RESERVED_NAMESPACES
+        ):
             raise ForbiddenMakoTemplateException("can not access mako reserved namespace attribute")
         self.generic_visit(node)
 
     def visit_Name(self, node):
         if node.id.startswith("__"):
             raise ForbiddenMakoTemplateException("can not access private method")
+        if isinstance(node.ctx, ast.Load) and node.id in MAKO_STRICT_RESERVED_NAMESPACES:
+            raise ForbiddenMakoTemplateException("can not access mako reserved namespace")
         self.generic_visit(node)
 
     def visit_Subscript(self, node):
@@ -251,119 +220,8 @@ def build_allowed_names(value_maps, *, extra=()):
     return allowed
 
 
-class WhitelistNameVisitor(ast.NodeVisitor):
-    """根标识符白名单 visitor（legacy 引擎版本）。
+class WhitelistNameVisitor(engine_mako_safety.WhitelistNameVisitor):
+    """沿用 legacy 的异常类型和日志入口。"""
 
-    行为与 ``bamboo_engine.utils.mako_safety.WhitelistNameVisitor`` 同步——只放行
-    ``allowed_names`` 中的根 ``Name``，并显式拦截 ``self/context/local/parent/next/
-    caller/pageargs`` 等 Mako 保留命名空间。
-    """
-
-    def __init__(self, allowed_names, mode="enforce", on_violation=None):
-        if mode not in {"warn", "enforce"}:
-            raise ValueError("invalid whitelist mode: {}".format(mode))
-        self.allowed_names = set(allowed_names)
-        self.mode = mode
-        self.on_violation = on_violation
-        self.scope_stack = []
-
-    def _name_allowed(self, name):
-        if name in MAKO_RESERVED_NAMESPACES:
-            return False
-        if name in self.allowed_names:
-            return True
-        for scope in self.scope_stack:
-            if name in scope:
-                return True
-        return False
-
-    def _violate(self, name, reason):
-        msg = "name not in whitelist: {} ({})".format(name, reason)
-        if self.on_violation is not None:
-            try:
-                self.on_violation(name, reason)
-            except Exception:  # pragma: no cover - defensive
-                logger.exception("on_violation callback raised")
-        if self.mode == "enforce":
-            raise ForbiddenMakoTemplateException(msg)
-        logger.warning("[mako_whitelist] %s", msg)
-
-    @staticmethod
-    def _collect_targets(target, into):
-        if isinstance(target, ast.Name):
-            into.add(target.id)
-        elif isinstance(target, ast.Starred):
-            WhitelistNameVisitor._collect_targets(target.value, into)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for elt in target.elts:
-                WhitelistNameVisitor._collect_targets(elt, into)
-
-    def visit_Name(self, node):
-        if not isinstance(node.ctx, ast.Load):
-            return
-        if node.id in MAKO_RESERVED_NAMESPACES:
-            return
-        if not self._name_allowed(node.id):
-            self._violate(node.id, "not in whitelist")
-
-    def visit_Attribute(self, node):
-        if self.mode == "enforce" and node.attr == "format":
-            self._violate(node.attr, "forbidden method")
-            return
-        if node.attr.startswith("__"):
-            self._violate(node.attr, "private attribute")
-            return
-        if node.attr in DANGEROUS_ATTR_NAMES:
-            self._violate(node.attr, "dangerous attribute")
-            return
-        if node.attr in FRAME_INTROSPECTION_ATTRS:
-            self._violate(node.attr, "frame or generator internals")
-            return
-        kind, root, attrs = resolve_attr_chain(node)
-        if kind == "name" and root in MAKO_RESERVED_NAMESPACES:
-            self._violate(root, "mako reserved namespace attribute")
-            return
-        if kind == "name":
-            reason = import_chain_violation(root, attrs, configured_import_aliases())
-            if reason:
-                self._violate(root, reason)
-                return
-        self.generic_visit(node)
-
-    def _enter_comprehension(self, node):
-        local = set()
-        for gen in node.generators:
-            self._collect_targets(gen.target, local)
-        self.scope_stack.append(local)
-        try:
-            self.generic_visit(node)
-        finally:
-            self.scope_stack.pop()
-
-    def visit_ListComp(self, node):
-        self._enter_comprehension(node)
-
-    def visit_SetComp(self, node):
-        self._enter_comprehension(node)
-
-    def visit_DictComp(self, node):
-        self._enter_comprehension(node)
-
-    def visit_GeneratorExp(self, node):
-        self._enter_comprehension(node)
-
-    def visit_Lambda(self, node):
-        local = set()
-        args = node.args
-        local.update(arg.arg for arg in args.args)
-        local.update(arg.arg for arg in args.kwonlyargs)
-        local.update(arg.arg for arg in getattr(args, "posonlyargs", ()) or ())
-        if args.vararg:
-            local.add(args.vararg.arg)
-        if args.kwarg:
-            local.add(args.kwarg.arg)
-        self.scope_stack.append(local)
-        try:
-            self.generic_visit(node)
-        finally:
-            self.scope_stack.pop()
+    exception_class = ForbiddenMakoTemplateException
+    logger = logger
